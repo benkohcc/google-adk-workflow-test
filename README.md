@@ -59,11 +59,17 @@ flowchart LR
 
 ### Going Back to an Earlier Step (Rewind & Overwrite)
 
-Clicking any completed step in the 4-step stepper (or using the **← Back to Step 1**, **← Back to Step 2**, or **↻ Re-run Step 3** buttons) calls `POST /api/workflow/rewind`:
+At any point after Step 1—including after all 3 HTML artifacts have been approved—you can rewind to an earlier step by clicking any completed step card in the 4-step stepper or using the **← Back to Step 1**, **← Back to Step 2 (Edit Draft)**, and **↻ Re-run Step 3 (3 Pages)** buttons.
 
-- **Rewind to Step 1**: Returns to the topic input; starting again clears all prior state (`draft_document`, `final_document`, all 3 HTML pages, and final approval) and re-runs Steps 1 → 4.
-- **Rewind to Step 2**: Clears `final_document`, `webpage_html_{en,fr,es}`, and `final_approval_status` via `state_delta`, starts a fresh ADK invocation at `human_review_agent` on the same `session_id`, and requires progressing through Steps 2 → 3 → 4 again.
-- **Rewind to Step 3**: Clears `webpage_html_{en,fr,es}` and `final_approval_status`, re-runs all 3 parallel agents, overwrites the HTML files, and pauses at Gate 2 for re-approval.
+Rewinding calls `POST /api/workflow/rewind` (`{ session_id, target_step }`), clears all downstream state on the same `session_id`, and forces you to progress through every subsequent phase again so prior outputs are overwritten:
+
+| Rewind Target | What Is Preserved | What Is Cleared & Overwritten | Phases Re-Run |
+| :--- | :--- | :--- | :--- |
+| **Step 1 (Writer)** | `session_id`, prior topic pre-filled | `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 1 → 2 → 3 → 4 |
+| **Step 2 (Gate 1)** | `session_id`, `draft_document` | `final_document`, `human_edited`, `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 2 → 3 → 4 |
+| **Step 3 (Parallel Pages)** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}` (and `output/` HTML files), `final_approval_status`, `approved_languages` | Steps 3 → 4 |
+
+Under the hood, ADK's `invocation_id` only advances forward, so `server.py` keeps three `Runner` instances (`create_workflow_app(start_step=1|2|3)`) sharing the same `session_service`. Rewinding starts a fresh `invocation_id` at `target_step` on the **same `session_id`** while clearing downstream keys via `state_delta`, preserving the full history in the Event Inspector.
 
 ---
 

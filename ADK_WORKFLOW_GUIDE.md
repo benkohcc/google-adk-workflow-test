@@ -96,16 +96,47 @@ sequenceDiagram
 
 ## 4. How Step Rewind & State Overwriting Work
 
-In ADK, an existing `invocation_id` only moves forward through its checkpoints. To support **going back to an earlier step** (where the user must progress through all later phases again and overwrite downstream data):
+In Google ADK, a paused `invocation_id` only moves **forward** through its saved `SequentialAgentState` checkpoints (unlike graph engines with built-in checkpoint time-travel). To let a user go back to an earlier step, overwrite downstream data, and progress through all later phases again—while keeping the same `session_id` and audit trail—this POC uses a three-part pattern:
 
 1. **Composable Sub-Pipelines (`create_workflow_app(start_step=1|2|3)`)**:
-   - `start_step=1`: `[writer_agent, human_review_agent, multilingual_webpage_agents, final_approval_agent]`
-   - `start_step=2`: `[human_review_agent, multilingual_webpage_agents, final_approval_agent]`
-   - `start_step=3`: `[multilingual_webpage_agents, final_approval_agent]`
-   All three runners share the exact same `APP_NAME` and `session_service`.
-2. **Clearing Downstream State via `state_delta`**:
-   - When `POST /api/workflow/rewind` runs on the **same `session_id`**, it passes a `state_delta` setting downstream keys (`final_document`, `webpage_html_{en,fr,es}`, `final_approval_status`, etc.) to `None` before starting the new invocation at `target_step`.
-   - The session history stays intact in the Event Inspector, while all downstream outputs are cleared and overwritten as the user progresses forward through the remaining gates.
+   - `runners[1]` → `[writer_agent, human_review_agent, multilingual_webpage_agents, final_approval_agent]`
+   - `runners[2]` → `[human_review_agent, multilingual_webpage_agents, final_approval_agent]`
+   - `runners[3]` → `[multilingual_webpage_agents, final_approval_agent]`
+   All three `Runner`s share the exact same `APP_NAME` and `session_service` (each builds its own sub-agent instances because ADK enforces a single `parent_agent` per agent instance).
+
+2. **Clearing Downstream State via `state_delta` on the Same `session_id`**:
+   When `POST /api/workflow/rewind` is called with `target_step`, `server.py` starts a **new `invocation_id`** on the **existing `session_id`** using `runners[target_step]` and passes a `state_delta` that resets every downstream key to `None`:
+
+   ```python
+   # Example: Rewinding to Step 2 (Human Gate 1)
+   clear_delta = {
+       "final_document": None,
+       "human_edited": False,
+       "review_status": "awaiting_human",
+       "webpage_html_en": None,
+       "webpage_html_fr": None,
+       "webpage_html_es": None,
+       "final_approval_status": None,
+       "final_approval_note": None,
+       "approved_languages": [],
+   }
+   async for event in runners[2].run_async(
+       user_id=user_id,
+       session_id=session_id,
+       new_message=rewind_msg,
+       state_delta=clear_delta,
+   ):
+       ...  # Pauses immediately at Gate 1 with a fresh invocation_id and call_id
+   ```
+
+3. **Routing Subsequent Resumes to the Active Runner (`runner_step`)**:
+   `workflow_runs[session_id]` records `runner_step = target_step` alongside the new `invocation_id` and `call_id`. When the user progresses forward again (`/api/workflow/resume` and `/api/workflow/approve-final`), `server.py` resumes with `runners[runner_step]`, ensuring all downstream steps re-run, overwrite `session.state` and `output/` files, and require Gate 2 approval again.
+
+| Rewind Target | Preserved State | Cleared & Overwritten State | Mandatory Re-Run Path |
+| :--- | :--- | :--- | :--- |
+| **Step 1** | `session_id`, prior topic | `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 1 → 2 → 3 → 4 |
+| **Step 2** | `session_id`, `draft_document` | `final_document`, `human_edited`, `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 2 → 3 → 4 |
+| **Step 3** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}`, `output/` HTML files, `final_approval_*` | Steps 3 → 4 |
 
 ---
 
