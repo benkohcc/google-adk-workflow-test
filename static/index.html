@@ -1,0 +1,781 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Google ADK Workflow — Human-in-the-Loop POC</title>
+  <style>
+    :root {
+      --bg: #0f172a;
+      --surface: #1e293b;
+      --surface-2: #0b1220;
+      --border: #334155;
+      --text: #f1f5f9;
+      --muted: #94a3b8;
+      --accent: #10b981;
+      --accent-hover: #059669;
+      --blue: #3b82f6;
+      --blue-hover: #2563eb;
+      --amber: #f59e0b;
+      --danger: #ef4444;
+      --radius: 12px;
+    }
+
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.6;
+    }
+
+    .container {
+      max-width: 980px;
+      margin: 0 auto;
+      padding: 32px 20px 64px;
+    }
+
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+      margin-bottom: 28px;
+      flex-wrap: wrap;
+    }
+
+    h1 {
+      margin: 0 0 6px;
+      font-size: 1.65rem;
+      letter-spacing: -0.02em;
+    }
+
+    .subtitle {
+      margin: 0;
+      color: var(--muted);
+      font-size: 0.95rem;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 6px 12px;
+      border-radius: 999px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: #34d399; border-color: #065f46; background: rgba(16, 185, 129, 0.1); }
+    .pill.warn { color: #fbbf24; border-color: #92400e; background: rgba(245, 158, 11, 0.12); }
+
+    /* Stepper */
+    .stepper {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      margin-bottom: 24px;
+    }
+
+    .step {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 14px 16px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      transition: border-color 0.2s, background 0.2s;
+    }
+    .step.active {
+      border-color: var(--blue);
+      background: rgba(59, 130, 246, 0.1);
+    }
+    .step.waiting {
+      border-color: var(--amber);
+      background: rgba(245, 158, 11, 0.1);
+    }
+    .step.done {
+      border-color: var(--accent);
+      background: rgba(16, 185, 129, 0.08);
+    }
+
+    .step-num {
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 0.85rem;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .step.active .step-num { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .step.waiting .step-num { background: var(--amber); border-color: var(--amber); color: #111827; }
+    .step.done .step-num { background: var(--accent); border-color: var(--accent); color: #052e16; }
+
+    .step-title { font-weight: 600; font-size: 0.92rem; }
+    .step-meta { font-size: 0.78rem; color: var(--muted); }
+
+    /* Cards */
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 24px;
+      margin-bottom: 20px;
+    }
+    .card h2 {
+      margin: 0 0 8px;
+      font-size: 1.2rem;
+    }
+    .card p.desc {
+      margin: 0 0 18px;
+      color: var(--muted);
+      font-size: 0.92rem;
+    }
+
+    .hidden { display: none !important; }
+
+    /* Buttons */
+    .btn-row {
+      display: flex;
+      gap: 10px;
+      flex-wrap: wrap;
+      align-items: center;
+    }
+    button, a.btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      padding: 10px 18px;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      font-size: 0.92rem;
+      font-weight: 600;
+      cursor: pointer;
+      text-decoration: none;
+      transition: background 0.15s, border-color 0.15s, opacity 0.15s;
+    }
+    button:disabled { opacity: 0.55; cursor: not-allowed; }
+    .btn-primary { background: var(--blue); color: #fff; }
+    .btn-primary:hover:not(:disabled) { background: var(--blue-hover); }
+    .btn-approve { background: var(--accent); color: #052e16; }
+    .btn-approve:hover:not(:disabled) { background: var(--accent-hover); color: #fff; }
+    .btn-secondary { background: transparent; border-color: var(--border); color: var(--text); }
+    .btn-secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); }
+
+    /* Document display & editor */
+    .doc-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 20px;
+      white-space: pre-wrap;
+      font-size: 0.98rem;
+      line-height: 1.75;
+      margin-bottom: 16px;
+    }
+
+    textarea.doc-editor {
+      width: 100%;
+      min-height: 260px;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--blue);
+      border-radius: 10px;
+      padding: 18px;
+      font-family: inherit;
+      font-size: 0.98rem;
+      line-height: 1.7;
+      resize: vertical;
+      margin-bottom: 12px;
+      outline: none;
+    }
+    textarea.doc-editor:focus {
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+    }
+
+    .field-label {
+      display: block;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    input.topic-input {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 12px 14px;
+      font-family: inherit;
+      font-size: 0.96rem;
+      margin-bottom: 16px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    input.topic-input:focus {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+    }
+
+    .toolbar-meta {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      font-size: 0.84rem;
+      color: var(--muted);
+    }
+
+    /* Alert */
+    .alert {
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin-bottom: 18px;
+      font-size: 0.9rem;
+    }
+    .alert-error {
+      background: rgba(239, 68, 68, 0.14);
+      border: 1px solid rgba(239, 68, 68, 0.45);
+      color: #fecaca;
+    }
+    .alert-warn {
+      background: rgba(245, 158, 11, 0.14);
+      border: 1px solid rgba(245, 158, 11, 0.45);
+      color: #fde68a;
+    }
+
+    /* Spinner */
+    .spinner-wrap {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      padding: 12px 0;
+      color: var(--muted);
+    }
+    .spinner {
+      width: 20px;
+      height: 20px;
+      border: 3px solid var(--border);
+      border-top-color: var(--blue);
+      border-radius: 50%;
+      animation: spin 0.8s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Result tabs & iframe */
+    .tabs {
+      display: flex;
+      gap: 8px;
+      margin-bottom: 14px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 10px;
+    }
+    .tab-btn {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 6px 12px;
+      font-size: 0.86rem;
+    }
+    .tab-btn.active {
+      background: rgba(59, 130, 246, 0.15);
+      border-color: var(--blue);
+      color: var(--text);
+    }
+
+    iframe.preview-frame {
+      width: 100%;
+      height: 540px;
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: #ffffff;
+    }
+
+    pre.code-box {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      overflow: auto;
+      max-height: 460px;
+      font-size: 0.82rem;
+      line-height: 1.5;
+      margin: 0;
+    }
+
+    details.inspector {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 20px;
+    }
+    details.inspector summary {
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 0.95rem;
+      color: var(--muted);
+    }
+    details.inspector[open] summary {
+      margin-bottom: 14px;
+      color: var(--text);
+    }
+
+    .kv-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .kv {
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      font-size: 0.82rem;
+    }
+    .kv-label { color: var(--muted); font-size: 0.75rem; margin-bottom: 2px; }
+    .kv-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
+
+    @media (max-width: 700px) {
+      .stepper { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header>
+      <div>
+        <h1>Google ADK Sequential Workflow POC</h1>
+        <p class="subtitle">Agent 1 (Draft) &rarr; Human Approval / Editor Gate &rarr; Agent 2 (Webpage)</p>
+      </div>
+      <span id="healthPill" class="pill">Checking backend...</span>
+    </header>
+
+    <div id="apiKeyBanner" class="alert alert-warn hidden">
+      <strong>GEMINI_API_KEY not detected.</strong> Copy <code>.env.example</code> to <code>.env</code>, add your Gemini API key, and restart <code>uvicorn server:app</code>.
+    </div>
+
+    <div id="errorBanner" class="alert alert-error hidden"></div>
+
+    <!-- 3-Step Pipeline Indicator -->
+    <div class="stepper">
+      <div id="step1Card" class="step">
+        <div class="step-num">1</div>
+        <div>
+          <div class="step-title">Writer Sub-Agent</div>
+          <div class="step-meta" id="step1Meta">~200-word draft</div>
+        </div>
+      </div>
+      <div id="step2Card" class="step">
+        <div class="step-num">2</div>
+        <div>
+          <div class="step-title">Human Review Gate</div>
+          <div class="step-meta" id="step2Meta">Approve or Edit &rarr; Done</div>
+        </div>
+      </div>
+      <div id="step3Card" class="step">
+        <div class="step-num">3</div>
+        <div>
+          <div class="step-title">Webpage Sub-Agent</div>
+          <div class="step-meta" id="step3Meta">Build standalone HTML page</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Panel 0: Start -->
+    <section id="panelStart" class="card">
+      <h2>Start Multi-Step ADK Workflow</h2>
+      <p class="desc">
+        Enter a topic below and click Start to invoke ADK's resumable <code>SequentialAgent</code>. Sub-agent 1 will draft a ~200-word essay on your topic, then pause the invocation at the Human Review Gate.
+      </p>
+      <label class="field-label" for="topicInput">Topic for Writer Sub-Agent</label>
+      <input
+        id="topicInput"
+        class="topic-input"
+        type="text"
+        value="Why Roger Federer is the greatest tennis player in history"
+        placeholder="e.g., Why Roger Federer is the greatest tennis player in history"
+      />
+      <div class="btn-row">
+        <button id="btnStart" class="btn-primary">Start Workflow</button>
+      </div>
+      <div id="startSpinner" class="spinner-wrap hidden">
+        <div class="spinner"></div>
+        <span>Running Step 1 (<code>writer_agent</code>) via Google ADK...</span>
+      </div>
+    </section>
+
+    <!-- Panel 2: Human Gate (Review + Editor) -->
+    <section id="panelHuman" class="card hidden">
+      <div class="toolbar-meta">
+        <div>
+          <h2 style="margin:0;">Step 2: Human Approval Gate</h2>
+          <span class="subtitle">ADK workflow is paused at <code>human_review_agent</code> waiting for your decision.</span>
+        </div>
+        <span id="wordCountPill" class="pill">0 words</span>
+      </div>
+
+      <!-- Read-only review mode -->
+      <div id="reviewMode">
+        <div id="draftDisplay" class="doc-box"></div>
+        <div class="btn-row">
+          <button id="btnApprove" class="btn-approve">Approve &amp; Continue</button>
+          <button id="btnEdit" class="btn-secondary">Edit Document</button>
+        </div>
+      </div>
+
+      <!-- Document editor mode -->
+      <div id="editorMode" class="hidden">
+        <textarea id="draftEditor" class="doc-editor" aria-label="Document editor"></textarea>
+        <div class="btn-row">
+          <button id="btnDone" class="btn-approve">Done &amp; Send to Next Step</button>
+          <button id="btnCancelEdit" class="btn-secondary">Cancel</button>
+        </div>
+      </div>
+
+      <div id="resumeSpinner" class="spinner-wrap hidden">
+        <div class="spinner"></div>
+        <span>Resuming ADK <code>invocation_id</code> and running Step 3 (<code>webpage_agent</code>)...</span>
+      </div>
+    </section>
+
+    <!-- Panel 3: Final Webpage -->
+    <section id="panelResult" class="card hidden">
+      <div class="toolbar-meta">
+        <div>
+          <h2 style="margin:0;">Step 3 Complete: Generated Webpage</h2>
+          <span id="resultSubtitle" class="subtitle"></span>
+        </div>
+        <div class="btn-row">
+          <a id="openOutputLink" class="btn btn-secondary" href="#" target="_blank" rel="noopener">Open HTML in New Tab</a>
+          <button id="btnRestart" class="btn-primary">Run Again</button>
+        </div>
+      </div>
+
+      <div class="tabs">
+        <button class="tab-btn active" data-tab="preview">Live Webpage Preview</button>
+        <button class="tab-btn" data-tab="source">HTML Source</button>
+        <button class="tab-btn" data-tab="passedText">Final Text Passed to Step 3</button>
+      </div>
+
+      <div id="tabPreview">
+        <iframe id="previewFrame" class="preview-frame" sandbox="allow-same-origin" title="Generated Webpage Preview"></iframe>
+      </div>
+      <div id="tabSource" class="hidden">
+        <pre id="htmlSourceBox" class="code-box"></pre>
+      </div>
+      <div id="tabPassedText" class="hidden">
+        <div id="finalTextBox" class="doc-box"></div>
+      </div>
+    </section>
+
+    <!-- ADK Context & State Inspector -->
+    <details id="inspector" class="inspector">
+      <summary>ADK Session State &amp; Event Inspector (Context Passing Trace)</summary>
+      <div class="kv-grid">
+        <div class="kv">
+          <div class="kv-label">session_id</div>
+          <div id="inspSessionId" class="kv-val">&mdash;</div>
+        </div>
+        <div class="kv">
+          <div class="kv-label">invocation_id (paused &amp; resumed)</div>
+          <div id="inspInvocationId" class="kv-val">&mdash;</div>
+        </div>
+        <div class="kv">
+          <div class="kv-label">review_status</div>
+          <div id="inspReviewStatus" class="kv-val">&mdash;</div>
+        </div>
+      </div>
+      <div style="margin-bottom:10px; font-size:0.82rem; color:var(--muted);">ADK Event Trace:</div>
+      <pre id="inspEvents" class="code-box">No workflow run yet.</pre>
+    </details>
+  </div>
+
+  <script>
+    const state = {
+      sessionId: null,
+      invocationId: null,
+      originalDraft: "",
+    };
+
+    const els = {
+      healthPill: document.getElementById("healthPill"),
+      apiKeyBanner: document.getElementById("apiKeyBanner"),
+      errorBanner: document.getElementById("errorBanner"),
+      step1Card: document.getElementById("step1Card"),
+      step2Card: document.getElementById("step2Card"),
+      step3Card: document.getElementById("step3Card"),
+      step1Meta: document.getElementById("step1Meta"),
+      step2Meta: document.getElementById("step2Meta"),
+      step3Meta: document.getElementById("step3Meta"),
+      panelStart: document.getElementById("panelStart"),
+      panelHuman: document.getElementById("panelHuman"),
+      panelResult: document.getElementById("panelResult"),
+      topicInput: document.getElementById("topicInput"),
+      btnStart: document.getElementById("btnStart"),
+      startSpinner: document.getElementById("startSpinner"),
+      reviewMode: document.getElementById("reviewMode"),
+      editorMode: document.getElementById("editorMode"),
+      draftDisplay: document.getElementById("draftDisplay"),
+      draftEditor: document.getElementById("draftEditor"),
+      wordCountPill: document.getElementById("wordCountPill"),
+      btnApprove: document.getElementById("btnApprove"),
+      btnEdit: document.getElementById("btnEdit"),
+      btnDone: document.getElementById("btnDone"),
+      btnCancelEdit: document.getElementById("btnCancelEdit"),
+      resumeSpinner: document.getElementById("resumeSpinner"),
+      resultSubtitle: document.getElementById("resultSubtitle"),
+      openOutputLink: document.getElementById("openOutputLink"),
+      btnRestart: document.getElementById("btnRestart"),
+      previewFrame: document.getElementById("previewFrame"),
+      htmlSourceBox: document.getElementById("htmlSourceBox"),
+      finalTextBox: document.getElementById("finalTextBox"),
+      tabPreview: document.getElementById("tabPreview"),
+      tabSource: document.getElementById("tabSource"),
+      tabPassedText: document.getElementById("tabPassedText"),
+      inspSessionId: document.getElementById("inspSessionId"),
+      inspInvocationId: document.getElementById("inspInvocationId"),
+      inspReviewStatus: document.getElementById("inspReviewStatus"),
+      inspEvents: document.getElementById("inspEvents"),
+    };
+
+    function countWords(text) {
+      const trimmed = (text || "").trim();
+      return trimmed ? trimmed.split(/\s+/).length : 0;
+    }
+
+    function updateWordCount(text) {
+      els.wordCountPill.textContent = `${countWords(text)} words`;
+    }
+
+    function showError(msg) {
+      if (!msg) {
+        els.errorBanner.classList.add("hidden");
+        els.errorBanner.textContent = "";
+      } else {
+        els.errorBanner.classList.remove("hidden");
+        els.errorBanner.textContent = msg;
+      }
+    }
+
+    function setStepStates(s1, s2, s3) {
+      [
+        [els.step1Card, s1],
+        [els.step2Card, s2],
+        [els.step3Card, s3],
+      ].forEach(([card, cls]) => {
+        card.className = "step" + (cls ? ` ${cls}` : "");
+      });
+    }
+
+    function updateInspector(data) {
+      els.inspSessionId.textContent = data.session_id || "—";
+      els.inspInvocationId.textContent = data.invocation_id || "—";
+      els.inspReviewStatus.textContent = (data.state && data.state.review_status) || data.status || "—";
+      els.inspEvents.textContent = JSON.stringify(data.events || [], null, 2);
+    }
+
+    async function checkHealth() {
+      try {
+        const res = await fetch("/api/health");
+        const data = await res.json();
+        if (data.has_api_key) {
+          els.healthPill.className = "pill ok";
+          els.healthPill.textContent = `ADK Ready (${data.model})`;
+          els.apiKeyBanner.classList.add("hidden");
+        } else {
+          els.healthPill.className = "pill warn";
+          els.healthPill.textContent = "Missing GEMINI_API_KEY";
+          els.apiKeyBanner.classList.remove("hidden");
+        }
+      } catch {
+        els.healthPill.className = "pill warn";
+        els.healthPill.textContent = "Backend unreachable";
+      }
+    }
+
+    async function startWorkflow() {
+      showError("");
+      const topic = els.topicInput.value.trim();
+      if (!topic) {
+        showError("Please enter a topic for the writer sub-agent.");
+        els.topicInput.focus();
+        return;
+      }
+
+      els.btnStart.disabled = true;
+      els.topicInput.disabled = true;
+      els.startSpinner.classList.remove("hidden");
+      setStepStates("active", "", "");
+      els.step1Meta.textContent = "Drafting essay...";
+
+      try {
+        const res = await fetch("/api/workflow/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ topic }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to start workflow");
+
+        state.sessionId = data.session_id;
+        state.invocationId = data.invocation_id;
+        state.originalDraft = data.draft_document;
+
+        els.draftDisplay.textContent = data.draft_document;
+        els.draftEditor.value = data.draft_document;
+        updateWordCount(data.draft_document);
+        updateInspector(data);
+
+        els.panelStart.classList.add("hidden");
+        els.panelResult.classList.add("hidden");
+        els.panelHuman.classList.remove("hidden");
+        els.reviewMode.classList.remove("hidden");
+        els.editorMode.classList.add("hidden");
+
+        setStepStates("done", "waiting", "");
+        els.step1Meta.textContent = `Drafted (${countWords(data.draft_document)} words)`;
+        els.step2Meta.textContent = "Paused — awaiting human";
+      } catch (err) {
+        showError(err.message);
+        setStepStates("", "", "");
+        els.step1Meta.textContent = "~200-word draft";
+      } finally {
+        els.btnStart.disabled = false;
+        els.topicInput.disabled = false;
+        els.startSpinner.classList.add("hidden");
+      }
+    }
+
+    async function resumeWorkflow(finalDocument, edited) {
+      showError("");
+      els.btnApprove.disabled = true;
+      els.btnEdit.disabled = true;
+      els.btnDone.disabled = true;
+      els.btnCancelEdit.disabled = true;
+      els.resumeSpinner.classList.remove("hidden");
+
+      setStepStates("done", "done", "active");
+      els.step2Meta.textContent = edited ? "Edited by human" : "Approved as-is";
+      els.step3Meta.textContent = "Generating HTML webpage...";
+
+      try {
+        const res = await fetch("/api/workflow/resume", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: state.sessionId,
+            final_document: finalDocument,
+            edited,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to resume workflow");
+
+        updateInspector(data);
+
+        els.previewFrame.srcdoc = data.webpage_html;
+        els.htmlSourceBox.textContent = data.webpage_html;
+        els.finalTextBox.textContent = data.final_document;
+        els.openOutputLink.href = data.output_url;
+        els.resultSubtitle.textContent = data.human_edited
+          ? "Built from your edited document and saved to output/latest.html."
+          : "Built from the approved draft and saved to output/latest.html.";
+
+        els.panelHuman.classList.add("hidden");
+        els.panelResult.classList.remove("hidden");
+        setStepStates("done", "done", "done");
+        els.step3Meta.textContent = "Webpage generated";
+      } catch (err) {
+        showError(err.message);
+        setStepStates("done", "waiting", "");
+        els.step3Meta.textContent = "Build standalone HTML page";
+      } finally {
+        els.btnApprove.disabled = false;
+        els.btnEdit.disabled = false;
+        els.btnDone.disabled = false;
+        els.btnCancelEdit.disabled = false;
+        els.resumeSpinner.classList.add("hidden");
+      }
+    }
+
+    // Event bindings
+    els.btnStart.addEventListener("click", startWorkflow);
+    els.topicInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") startWorkflow();
+    });
+
+    els.btnApprove.addEventListener("click", () => {
+      resumeWorkflow(state.originalDraft, false);
+    });
+
+    els.btnEdit.addEventListener("click", () => {
+      els.draftEditor.value = state.originalDraft;
+      updateWordCount(els.draftEditor.value);
+      els.reviewMode.classList.add("hidden");
+      els.editorMode.classList.remove("hidden");
+      els.draftEditor.focus();
+    });
+
+    els.btnCancelEdit.addEventListener("click", () => {
+      els.editorMode.classList.add("hidden");
+      els.reviewMode.classList.remove("hidden");
+      updateWordCount(state.originalDraft);
+    });
+
+    els.draftEditor.addEventListener("input", () => {
+      updateWordCount(els.draftEditor.value);
+    });
+
+    els.btnDone.addEventListener("click", () => {
+      const editedText = els.draftEditor.value.trim();
+      if (!editedText) {
+        showError("Document text cannot be empty.");
+        return;
+      }
+      const wasChanged = editedText !== state.originalDraft.trim();
+      resumeWorkflow(editedText, wasChanged);
+    });
+
+    els.btnRestart.addEventListener("click", () => {
+      showError("");
+      state.sessionId = null;
+      state.invocationId = null;
+      state.originalDraft = "";
+      els.panelResult.classList.add("hidden");
+      els.panelHuman.classList.add("hidden");
+      els.panelStart.classList.remove("hidden");
+      setStepStates("", "", "");
+      els.step1Meta.textContent = "~200-word draft";
+      els.step2Meta.textContent = "Approve or Edit → Done";
+      els.step3Meta.textContent = "Build standalone HTML page";
+    });
+
+    // Result tabs
+    document.querySelectorAll(".tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
+        btn.classList.add("active");
+        const tab = btn.dataset.tab;
+        els.tabPreview.classList.toggle("hidden", tab !== "preview");
+        els.tabSource.classList.toggle("hidden", tab !== "source");
+        els.tabPassedText.classList.toggle("hidden", tab !== "passedText");
+      });
+    });
+
+    checkHealth();
+  </script>
+</body>
+</html>
