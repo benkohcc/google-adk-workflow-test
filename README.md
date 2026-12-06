@@ -136,3 +136,15 @@ Run the included smoke tests to verify Gate 1 pause/resume, 3-agent parallel exe
 ```bash
 uv run python test_workflow.py
 ```
+
+---
+
+## Next Steps: Process Recovery & Production Hardening
+
+Right now, this POC stores ADK sessions (`InMemorySessionService`) and run metadata (`workflow_runs`) in Python memory, so a server crash or restart clears active and paused workflows. Because `ResumabilityConfig(is_resumable=True)` is already enabled on the ADK `App`, making the workflow crash-resilient requires four focused upgrades:
+
+1. **Durable Session Storage**: Replace `InMemorySessionService()` in `server.py` with `DatabaseSessionService` (SQLite / PostgreSQL) or `VertexAiSessionService`. ADK automatically persists `session.state`, events, and per-agent checkpoints (including per-branch completion inside `ParallelAgent`, so a crash after EN and FR finish only re-runs ES on resume).
+2. **Persist Run Metadata**: Move `workflow_runs` (`session_id`, `invocation_id`, `call_id`, `runner_step`, `status`) into a database table so paused gates survive restarts.
+3. **Mid-Flight Crash Recovery**: Add a startup recovery sweep or background worker queue (e.g., Cloud Tasks, Celery, or a DB job poller) that detects runs left in `status = "running"` after an unexpected crash and resumes their saved `invocation_id` via `runner.run_async(...)`—or expose a `/api/workflow/{session_id}` status endpoint so the UI can offer a **Resume** action.
+4. **Async Human Notifications (Optional)**: Pair the durable database with single-use review tokens sent via email or Slack (`https://yourapp.com/review/<token>`) so reviewers can approve or edit hours or days later.
+
