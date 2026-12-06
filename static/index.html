@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Google ADK Workflow — Human-in-the-Loop POC</title>
+  <title>Google ADK Workflow — Parallel + Multi-Gate HITL POC</title>
   <style>
     :root {
       --bg: #0f172a;
@@ -31,7 +31,7 @@
     }
 
     .container {
-      max-width: 980px;
+      max-width: 1040px;
       margin: 0 auto;
       padding: 32px 20px 64px;
     }
@@ -41,20 +41,20 @@
       justify-content: space-between;
       align-items: flex-start;
       gap: 16px;
-      margin-bottom: 28px;
+      margin-bottom: 24px;
       flex-wrap: wrap;
     }
 
     h1 {
       margin: 0 0 6px;
-      font-size: 1.65rem;
+      font-size: 1.6rem;
       letter-spacing: -0.02em;
     }
 
     .subtitle {
       margin: 0;
       color: var(--muted);
-      font-size: 0.95rem;
+      font-size: 0.92rem;
     }
 
     .pill {
@@ -72,22 +72,22 @@
     .pill.ok { color: #34d399; border-color: #065f46; background: rgba(16, 185, 129, 0.1); }
     .pill.warn { color: #fbbf24; border-color: #92400e; background: rgba(245, 158, 11, 0.12); }
 
-    /* Stepper */
+    /* 4-Step Stepper */
     .stepper {
       display: grid;
-      grid-template-columns: repeat(3, 1fr);
-      gap: 12px;
-      margin-bottom: 24px;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 10px;
+      margin-bottom: 22px;
     }
 
     .step {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
-      padding: 14px 16px;
+      padding: 12px 14px;
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       transition: border-color 0.2s, background 0.2s;
     }
     .step.active {
@@ -102,16 +102,33 @@
       border-color: var(--accent);
       background: rgba(16, 185, 129, 0.08);
     }
+    .step.clickable {
+      cursor: pointer;
+    }
+    .step.clickable:hover {
+      border-color: var(--blue);
+      background: rgba(59, 130, 246, 0.14);
+      transform: translateY(-1px);
+    }
+    .step-hint {
+      font-size: 0.7rem;
+      color: var(--blue);
+      margin-top: 2px;
+      display: none;
+    }
+    .step.clickable .step-hint {
+      display: block;
+    }
 
     .step-num {
-      width: 30px;
-      height: 30px;
+      width: 28px;
+      height: 28px;
       border-radius: 50%;
       display: flex;
       align-items: center;
       justify-content: center;
       font-weight: 700;
-      font-size: 0.85rem;
+      font-size: 0.82rem;
       background: var(--surface-2);
       border: 1px solid var(--border);
       flex-shrink: 0;
@@ -120,8 +137,8 @@
     .step.waiting .step-num { background: var(--amber); border-color: var(--amber); color: #111827; }
     .step.done .step-num { background: var(--accent); border-color: var(--accent); color: #052e16; }
 
-    .step-title { font-weight: 600; font-size: 0.92rem; }
-    .step-meta { font-size: 0.78rem; color: var(--muted); }
+    .step-title { font-weight: 600; font-size: 0.88rem; }
+    .step-meta { font-size: 0.75rem; color: var(--muted); }
 
     /* Cards */
     .card {
@@ -133,7 +150,7 @@
     }
     .card h2 {
       margin: 0 0 8px;
-      font-size: 1.2rem;
+      font-size: 1.18rem;
     }
     .card p.desc {
       margin: 0 0 18px;
@@ -155,10 +172,10 @@
       align-items: center;
       justify-content: center;
       gap: 8px;
-      padding: 10px 18px;
+      padding: 10px 16px;
       border-radius: 8px;
       border: 1px solid transparent;
-      font-size: 0.92rem;
+      font-size: 0.9rem;
       font-weight: 600;
       cursor: pointer;
       text-decoration: none;
@@ -172,28 +189,54 @@
     .btn-secondary { background: transparent; border-color: var(--border); color: var(--text); }
     .btn-secondary:hover:not(:disabled) { background: rgba(255, 255, 255, 0.06); }
 
-    /* Document display & editor */
+    /* Inputs & Document display */
+    .field-label {
+      display: block;
+      font-size: 0.86rem;
+      font-weight: 600;
+      color: var(--muted);
+      margin-bottom: 8px;
+    }
+
+    input.text-input {
+      width: 100%;
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 11px 14px;
+      font-family: inherit;
+      font-size: 0.95rem;
+      margin-bottom: 14px;
+      outline: none;
+      transition: border-color 0.15s, box-shadow 0.15s;
+    }
+    input.text-input:focus {
+      border-color: var(--blue);
+      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
+    }
+
     .doc-box {
       background: var(--surface-2);
       border: 1px solid var(--border);
       border-radius: 10px;
       padding: 20px;
       white-space: pre-wrap;
-      font-size: 0.98rem;
+      font-size: 0.96rem;
       line-height: 1.75;
       margin-bottom: 16px;
     }
 
     textarea.doc-editor {
       width: 100%;
-      min-height: 260px;
+      min-height: 250px;
       background: var(--surface-2);
       color: var(--text);
       border: 1px solid var(--blue);
       border-radius: 10px;
       padding: 18px;
       font-family: inherit;
-      font-size: 0.98rem;
+      font-size: 0.96rem;
       line-height: 1.7;
       resize: vertical;
       margin-bottom: 12px;
@@ -203,42 +246,18 @@
       box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
     }
 
-    .field-label {
-      display: block;
-      font-size: 0.86rem;
-      font-weight: 600;
-      color: var(--muted);
-      margin-bottom: 8px;
-    }
-
-    input.topic-input {
-      width: 100%;
-      background: var(--surface-2);
-      color: var(--text);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px 14px;
-      font-family: inherit;
-      font-size: 0.96rem;
-      margin-bottom: 16px;
-      outline: none;
-      transition: border-color 0.15s, box-shadow 0.15s;
-    }
-    input.topic-input:focus {
-      border-color: var(--blue);
-      box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.25);
-    }
-
     .toolbar-meta {
       display: flex;
       justify-content: space-between;
       align-items: center;
-      margin-bottom: 12px;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
       font-size: 0.84rem;
       color: var(--muted);
     }
 
-    /* Alert */
+    /* Alerts */
     .alert {
       padding: 12px 16px;
       border-radius: 8px;
@@ -254,6 +273,11 @@
       background: rgba(245, 158, 11, 0.14);
       border: 1px solid rgba(245, 158, 11, 0.45);
       color: #fde68a;
+    }
+    .alert-success {
+      background: rgba(16, 185, 129, 0.14);
+      border: 1px solid rgba(16, 185, 129, 0.45);
+      color: #a7f3d0;
     }
 
     /* Spinner */
@@ -274,30 +298,38 @@
     }
     @keyframes spin { to { transform: rotate(360deg); } }
 
-    /* Result tabs & iframe */
-    .tabs {
+    /* Tabs & Preview */
+    .tabs-bar {
       display: flex;
-      gap: 8px;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
       margin-bottom: 14px;
       border-bottom: 1px solid var(--border);
-      padding-bottom: 10px;
+      padding-bottom: 12px;
+    }
+    .tab-group {
+      display: flex;
+      gap: 8px;
+      flex-wrap: wrap;
     }
     .tab-btn {
       background: transparent;
       color: var(--muted);
-      border: 1px solid transparent;
+      border: 1px solid var(--border);
       padding: 6px 12px;
-      font-size: 0.86rem;
+      font-size: 0.84rem;
     }
     .tab-btn.active {
-      background: rgba(59, 130, 246, 0.15);
+      background: rgba(59, 130, 246, 0.18);
       border-color: var(--blue);
       color: var(--text);
     }
 
     iframe.preview-frame {
       width: 100%;
-      height: 540px;
+      height: 520px;
       border: 1px solid var(--border);
       border-radius: 10px;
       background: #ffffff;
@@ -313,6 +345,14 @@
       font-size: 0.82rem;
       line-height: 1.5;
       margin: 0;
+    }
+
+    .approval-box {
+      margin-top: 18px;
+      padding: 18px;
+      border-radius: 10px;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+      background: rgba(245, 158, 11, 0.08);
     }
 
     details.inspector {
@@ -334,7 +374,7 @@
 
     .kv-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 10px;
       margin-bottom: 14px;
     }
@@ -348,7 +388,10 @@
     .kv-label { color: var(--muted); font-size: 0.75rem; margin-bottom: 2px; }
     .kv-val { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; word-break: break-all; }
 
-    @media (max-width: 700px) {
+    @media (max-width: 820px) {
+      .stepper { grid-template-columns: repeat(2, 1fr); }
+    }
+    @media (max-width: 520px) {
       .stepper { grid-template-columns: 1fr; }
     }
   </style>
@@ -357,8 +400,8 @@
   <div class="container">
     <header>
       <div>
-        <h1>Google ADK Sequential Workflow POC</h1>
-        <p class="subtitle">Agent 1 (Draft) &rarr; Human Approval / Editor Gate &rarr; Agent 2 (Webpage)</p>
+        <h1>Google ADK Parallel &amp; Multi-Gate Workflow POC</h1>
+        <p class="subtitle">Writer Agent &rarr; Human Gate 1 (Approve/Edit) &rarr; 3 Parallel Webpage Agents (EN, FR, ES) &rarr; Human Gate 2 (Final Approval)</p>
       </div>
       <span id="healthPill" class="pill">Checking backend...</span>
     </header>
@@ -368,28 +411,39 @@
     </div>
 
     <div id="errorBanner" class="alert alert-error hidden"></div>
+    <div id="rewindBanner" class="alert alert-warn hidden"></div>
 
-    <!-- 3-Step Pipeline Indicator -->
+    <!-- 4-Step Pipeline Indicator -->
     <div class="stepper">
-      <div id="step1Card" class="step">
+      <div id="step1Card" class="step" data-step="1">
         <div class="step-num">1</div>
         <div>
           <div class="step-title">Writer Sub-Agent</div>
           <div class="step-meta" id="step1Meta">~200-word draft</div>
+          <div class="step-hint">Click to go back &amp; redraft</div>
         </div>
       </div>
-      <div id="step2Card" class="step">
+      <div id="step2Card" class="step" data-step="2">
         <div class="step-num">2</div>
         <div>
-          <div class="step-title">Human Review Gate</div>
+          <div class="step-title">Human Gate 1</div>
           <div class="step-meta" id="step2Meta">Approve or Edit &rarr; Done</div>
+          <div class="step-hint">Click to go back &amp; edit draft</div>
         </div>
       </div>
-      <div id="step3Card" class="step">
+      <div id="step3Card" class="step" data-step="3">
         <div class="step-num">3</div>
         <div>
-          <div class="step-title">Webpage Sub-Agent</div>
-          <div class="step-meta" id="step3Meta">Build standalone HTML page</div>
+          <div class="step-title">3 Parallel Agents</div>
+          <div class="step-meta" id="step3Meta">EN, FR &amp; ES HTML pages</div>
+          <div class="step-hint">Click to regenerate 3 pages</div>
+        </div>
+      </div>
+      <div id="step4Card" class="step" data-step="4">
+        <div class="step-num">4</div>
+        <div>
+          <div class="step-title">Human Gate 2</div>
+          <div class="step-meta" id="step4Meta">Approve all 3 HTML artifacts</div>
         </div>
       </div>
     </div>
@@ -398,12 +452,12 @@
     <section id="panelStart" class="card">
       <h2>Start Multi-Step ADK Workflow</h2>
       <p class="desc">
-        Enter a topic below and click Start to invoke ADK's resumable <code>SequentialAgent</code>. Sub-agent 1 will draft a ~200-word essay on your topic, then pause the invocation at the Human Review Gate.
+        Enter a topic below and click Start. ADK's <code>SequentialAgent</code> will draft a ~200-word essay, pause at Gate 1 for your review/edits, fan out to <strong>3 parallel webpage agents (English, French, Spanish)</strong> via <code>ParallelAgent</code>, and pause at Gate 2 for final approval of all 3 HTML artifacts.
       </p>
       <label class="field-label" for="topicInput">Topic for Writer Sub-Agent</label>
       <input
         id="topicInput"
-        class="topic-input"
+        class="text-input"
         type="text"
         value="Why Roger Federer is the greatest tennis player in history"
         placeholder="e.g., Why Roger Federer is the greatest tennis player in history"
@@ -417,85 +471,118 @@
       </div>
     </section>
 
-    <!-- Panel 2: Human Gate (Review + Editor) -->
+    <!-- Panel 2: Human Gate 1 (Draft Review + Editor) -->
     <section id="panelHuman" class="card hidden">
       <div class="toolbar-meta">
         <div>
-          <h2 style="margin:0;">Step 2: Human Approval Gate</h2>
+          <h2 style="margin:0;">Step 2: Human Gate 1 — Draft Approval &amp; Editor</h2>
           <span class="subtitle">ADK workflow is paused at <code>human_review_agent</code> waiting for your decision.</span>
         </div>
         <span id="wordCountPill" class="pill">0 words</span>
       </div>
 
-      <!-- Read-only review mode -->
       <div id="reviewMode">
         <div id="draftDisplay" class="doc-box"></div>
         <div class="btn-row">
-          <button id="btnApprove" class="btn-approve">Approve &amp; Continue</button>
+          <button id="btnApprove" class="btn-approve">Approve &amp; Generate 3 Pages (EN, FR, ES)</button>
           <button id="btnEdit" class="btn-secondary">Edit Document</button>
+          <button id="btnBackToStep1" class="btn-secondary">&larr; Back to Step 1</button>
         </div>
       </div>
 
-      <!-- Document editor mode -->
       <div id="editorMode" class="hidden">
         <textarea id="draftEditor" class="doc-editor" aria-label="Document editor"></textarea>
         <div class="btn-row">
-          <button id="btnDone" class="btn-approve">Done &amp; Send to Next Step</button>
+          <button id="btnDone" class="btn-approve">Done &amp; Generate 3 Pages (EN, FR, ES)</button>
           <button id="btnCancelEdit" class="btn-secondary">Cancel</button>
         </div>
       </div>
 
       <div id="resumeSpinner" class="spinner-wrap hidden">
         <div class="spinner"></div>
-        <span>Resuming ADK <code>invocation_id</code> and running Step 3 (<code>webpage_agent</code>)...</span>
+        <span>Resuming ADK <code>invocation_id</code> and running 3 parallel agents (<code>webpage_agent_en</code>, <code>webpage_agent_fr</code>, <code>webpage_agent_es</code>)...</span>
       </div>
     </section>
 
-    <!-- Panel 3: Final Webpage -->
-    <section id="panelResult" class="card hidden">
+    <!-- Panel 3 & 4: 3 Parallel Pages + Final Human Approval Gate -->
+    <section id="panelFinal" class="card hidden">
       <div class="toolbar-meta">
         <div>
-          <h2 style="margin:0;">Step 3 Complete: Generated Webpage</h2>
+          <h2 id="finalHeading" style="margin:0;">Step 4: Human Gate 2 — Final Approval of All 3 HTML Artifacts</h2>
           <span id="resultSubtitle" class="subtitle"></span>
         </div>
         <div class="btn-row">
-          <a id="openOutputLink" class="btn btn-secondary" href="#" target="_blank" rel="noopener">Open HTML in New Tab</a>
-          <button id="btnRestart" class="btn-primary">Run Again</button>
+          <button id="btnBackToStep2" class="btn-secondary">&larr; Back to Step 2 (Edit Draft)</button>
+          <button id="btnBackToStep3" class="btn-secondary">&#8635; Re-run Step 3 (3 Pages)</button>
+          <a id="openOutputLink" class="btn btn-secondary" href="#" target="_blank" rel="noopener">Open Current Language in New Tab</a>
+          <button id="btnRestart" class="btn-secondary">New Session</button>
         </div>
       </div>
 
-      <div class="tabs">
-        <button class="tab-btn active" data-tab="preview">Live Webpage Preview</button>
-        <button class="tab-btn" data-tab="source">HTML Source</button>
-        <button class="tab-btn" data-tab="passedText">Final Text Passed to Step 3</button>
+      <div id="finalApprovedBanner" class="alert alert-success hidden"></div>
+
+      <!-- Language Selector + View Mode Tabs -->
+      <div class="tabs-bar">
+        <div class="tab-group" id="langTabs">
+          <button class="tab-btn active" data-lang="en">English (EN)</button>
+          <button class="tab-btn" data-lang="fr">Fran&ccedil;ais (FR)</button>
+          <button class="tab-btn" data-lang="es">Espa&ntilde;ol (ES)</button>
+        </div>
+        <div class="tab-group" id="viewTabs">
+          <button class="tab-btn active" data-view="preview">Live Preview</button>
+          <button class="tab-btn" data-view="source">HTML Source</button>
+          <button class="tab-btn" data-view="passedText">Approved Draft Text</button>
+        </div>
       </div>
 
-      <div id="tabPreview">
+      <div id="viewPreview">
         <iframe id="previewFrame" class="preview-frame" sandbox="allow-same-origin" title="Generated Webpage Preview"></iframe>
       </div>
-      <div id="tabSource" class="hidden">
+      <div id="viewSource" class="hidden">
         <pre id="htmlSourceBox" class="code-box"></pre>
       </div>
-      <div id="tabPassedText" class="hidden">
+      <div id="viewPassedText" class="hidden">
         <div id="finalTextBox" class="doc-box"></div>
+      </div>
+
+      <!-- Final Approval Action Bar (hidden after approval) -->
+      <div id="finalApprovalBox" class="approval-box">
+        <div style="font-weight:700; margin-bottom:4px;">ADK Paused at Final Approval Gate (<code>final_approval_agent</code>)</div>
+        <p class="subtitle" style="margin-bottom:12px;">
+          Inspect all 3 language tabs above (English, French, Spanish). When ready, approve all 3 HTML artifacts to complete the ADK workflow.
+        </p>
+        <label class="field-label" for="approvalNoteInput">Optional Approval Note</label>
+        <input
+          id="approvalNoteInput"
+          class="text-input"
+          type="text"
+          placeholder="e.g., Looks great across all three languages!"
+        />
+        <div class="btn-row">
+          <button id="btnApproveFinal" class="btn-approve">Approve All 3 HTML Artifacts</button>
+        </div>
+        <div id="finalSpinner" class="spinner-wrap hidden">
+          <div class="spinner"></div>
+          <span>Resuming ADK <code>invocation_id</code> at <code>final_approval_agent</code>...</span>
+        </div>
       </div>
     </section>
 
     <!-- ADK Context & State Inspector -->
     <details id="inspector" class="inspector">
-      <summary>ADK Session State &amp; Event Inspector (Context Passing Trace)</summary>
+      <summary>ADK Session State &amp; Event Inspector (Parallel Branches &amp; Multi-Gate Trace)</summary>
       <div class="kv-grid">
         <div class="kv">
           <div class="kv-label">session_id</div>
           <div id="inspSessionId" class="kv-val">&mdash;</div>
         </div>
         <div class="kv">
-          <div class="kv-label">invocation_id (paused &amp; resumed)</div>
+          <div class="kv-label">invocation_id (paused twice &amp; resumed)</div>
           <div id="inspInvocationId" class="kv-val">&mdash;</div>
         </div>
         <div class="kv">
-          <div class="kv-label">review_status</div>
-          <div id="inspReviewStatus" class="kv-val">&mdash;</div>
+          <div class="kv-label">workflow status</div>
+          <div id="inspStatus" class="kv-val">&mdash;</div>
         </div>
       </div>
       <div style="margin-bottom:10px; font-size:0.82rem; color:var(--muted);">ADK Event Trace:</div>
@@ -508,21 +595,29 @@
       sessionId: null,
       invocationId: null,
       originalDraft: "",
+      pages: {},
+      selectedLang: "en",
+      selectedView: "preview",
+      currentStep: 1,
+      busy: false,
     };
 
     const els = {
       healthPill: document.getElementById("healthPill"),
       apiKeyBanner: document.getElementById("apiKeyBanner"),
       errorBanner: document.getElementById("errorBanner"),
+      rewindBanner: document.getElementById("rewindBanner"),
       step1Card: document.getElementById("step1Card"),
       step2Card: document.getElementById("step2Card"),
       step3Card: document.getElementById("step3Card"),
+      step4Card: document.getElementById("step4Card"),
       step1Meta: document.getElementById("step1Meta"),
       step2Meta: document.getElementById("step2Meta"),
       step3Meta: document.getElementById("step3Meta"),
+      step4Meta: document.getElementById("step4Meta"),
       panelStart: document.getElementById("panelStart"),
       panelHuman: document.getElementById("panelHuman"),
-      panelResult: document.getElementById("panelResult"),
+      panelFinal: document.getElementById("panelFinal"),
       topicInput: document.getElementById("topicInput"),
       btnStart: document.getElementById("btnStart"),
       startSpinner: document.getElementById("startSpinner"),
@@ -533,21 +628,30 @@
       wordCountPill: document.getElementById("wordCountPill"),
       btnApprove: document.getElementById("btnApprove"),
       btnEdit: document.getElementById("btnEdit"),
+      btnBackToStep1: document.getElementById("btnBackToStep1"),
       btnDone: document.getElementById("btnDone"),
       btnCancelEdit: document.getElementById("btnCancelEdit"),
       resumeSpinner: document.getElementById("resumeSpinner"),
+      finalHeading: document.getElementById("finalHeading"),
       resultSubtitle: document.getElementById("resultSubtitle"),
+      finalApprovedBanner: document.getElementById("finalApprovedBanner"),
+      btnBackToStep2: document.getElementById("btnBackToStep2"),
+      btnBackToStep3: document.getElementById("btnBackToStep3"),
       openOutputLink: document.getElementById("openOutputLink"),
       btnRestart: document.getElementById("btnRestart"),
       previewFrame: document.getElementById("previewFrame"),
       htmlSourceBox: document.getElementById("htmlSourceBox"),
       finalTextBox: document.getElementById("finalTextBox"),
-      tabPreview: document.getElementById("tabPreview"),
-      tabSource: document.getElementById("tabSource"),
-      tabPassedText: document.getElementById("tabPassedText"),
+      viewPreview: document.getElementById("viewPreview"),
+      viewSource: document.getElementById("viewSource"),
+      viewPassedText: document.getElementById("viewPassedText"),
+      finalApprovalBox: document.getElementById("finalApprovalBox"),
+      approvalNoteInput: document.getElementById("approvalNoteInput"),
+      btnApproveFinal: document.getElementById("btnApproveFinal"),
+      finalSpinner: document.getElementById("finalSpinner"),
       inspSessionId: document.getElementById("inspSessionId"),
       inspInvocationId: document.getElementById("inspInvocationId"),
-      inspReviewStatus: document.getElementById("inspReviewStatus"),
+      inspStatus: document.getElementById("inspStatus"),
       inspEvents: document.getElementById("inspEvents"),
     };
 
@@ -570,21 +674,53 @@
       }
     }
 
-    function setStepStates(s1, s2, s3) {
+    function showRewindNotice(msg) {
+      if (!msg) {
+        els.rewindBanner.classList.add("hidden");
+        els.rewindBanner.textContent = "";
+      } else {
+        els.rewindBanner.classList.remove("hidden");
+        els.rewindBanner.textContent = msg;
+      }
+    }
+
+    function setStepStates(s1, s2, s3, s4, activeStepNum = 1) {
+      state.currentStep = activeStepNum;
       [
-        [els.step1Card, s1],
-        [els.step2Card, s2],
-        [els.step3Card, s3],
-      ].forEach(([card, cls]) => {
-        card.className = "step" + (cls ? ` ${cls}` : "");
+        [els.step1Card, s1, 1],
+        [els.step2Card, s2, 2],
+        [els.step3Card, s3, 3],
+        [els.step4Card, s4, 4],
+      ].forEach(([card, cls, stepNum]) => {
+        const canRewind = Boolean(state.sessionId) && !state.busy && stepNum < activeStepNum && stepNum <= 3;
+        card.className = "step" + (cls ? ` ${cls}` : "") + (canRewind ? " clickable" : "");
       });
     }
 
     function updateInspector(data) {
       els.inspSessionId.textContent = data.session_id || "—";
       els.inspInvocationId.textContent = data.invocation_id || "—";
-      els.inspReviewStatus.textContent = (data.state && data.state.review_status) || data.status || "—";
+      els.inspStatus.textContent = data.status || "—";
       els.inspEvents.textContent = JSON.stringify(data.events || [], null, 2);
+    }
+
+    function renderSelectedPage() {
+      const page = state.pages[state.selectedLang];
+      if (!page) return;
+      els.previewFrame.srcdoc = page.html;
+      els.htmlSourceBox.textContent = page.html;
+      els.openOutputLink.href = page.output_url;
+      els.openOutputLink.textContent = `Open ${page.language} HTML in New Tab`;
+
+      document.querySelectorAll("#langTabs .tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.lang === state.selectedLang);
+      });
+      document.querySelectorAll("#viewTabs .tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.view === state.selectedView);
+      });
+      els.viewPreview.classList.toggle("hidden", state.selectedView !== "preview");
+      els.viewSource.classList.toggle("hidden", state.selectedView !== "source");
+      els.viewPassedText.classList.toggle("hidden", state.selectedView !== "passedText");
     }
 
     async function checkHealth() {
@@ -608,6 +744,7 @@
 
     async function startWorkflow() {
       showError("");
+      showRewindNotice("");
       const topic = els.topicInput.value.trim();
       if (!topic) {
         showError("Please enter a topic for the writer sub-agent.");
@@ -615,17 +752,21 @@
         return;
       }
 
+      state.busy = true;
       els.btnStart.disabled = true;
       els.topicInput.disabled = true;
       els.startSpinner.classList.remove("hidden");
-      setStepStates("active", "", "");
+      setStepStates("active", "", "", "", 1);
       els.step1Meta.textContent = "Drafting essay...";
+      els.step2Meta.textContent = "Approve or Edit → Done";
+      els.step3Meta.textContent = "EN, FR & ES HTML pages";
+      els.step4Meta.textContent = "Approve all 3 HTML artifacts";
 
       try {
         const res = await fetch("/api/workflow/start", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ topic }),
+          body: JSON.stringify({ topic, session_id: state.sessionId }),
         });
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Failed to start workflow");
@@ -633,6 +774,7 @@
         state.sessionId = data.session_id;
         state.invocationId = data.invocation_id;
         state.originalDraft = data.draft_document;
+        state.pages = {};
 
         els.draftDisplay.textContent = data.draft_document;
         els.draftEditor.value = data.draft_document;
@@ -640,36 +782,43 @@
         updateInspector(data);
 
         els.panelStart.classList.add("hidden");
-        els.panelResult.classList.add("hidden");
+        els.panelFinal.classList.add("hidden");
         els.panelHuman.classList.remove("hidden");
         els.reviewMode.classList.remove("hidden");
         els.editorMode.classList.add("hidden");
 
-        setStepStates("done", "waiting", "");
+        state.busy = false;
+        setStepStates("done", "waiting", "", "", 2);
         els.step1Meta.textContent = `Drafted (${countWords(data.draft_document)} words)`;
         els.step2Meta.textContent = "Paused — awaiting human";
       } catch (err) {
+        state.busy = false;
         showError(err.message);
-        setStepStates("", "", "");
+        setStepStates("", "", "", "", 1);
         els.step1Meta.textContent = "~200-word draft";
       } finally {
+        state.busy = false;
         els.btnStart.disabled = false;
         els.topicInput.disabled = false;
         els.startSpinner.classList.add("hidden");
       }
     }
 
-    async function resumeWorkflow(finalDocument, edited) {
+    async function resumeDraftGate(finalDocument, edited) {
       showError("");
+      showRewindNotice("");
+      state.busy = true;
       els.btnApprove.disabled = true;
       els.btnEdit.disabled = true;
+      els.btnBackToStep1.disabled = true;
       els.btnDone.disabled = true;
       els.btnCancelEdit.disabled = true;
       els.resumeSpinner.classList.remove("hidden");
 
-      setStepStates("done", "done", "active");
+      setStepStates("done", "done", "active", "", 3);
       els.step2Meta.textContent = edited ? "Edited by human" : "Approved as-is";
-      els.step3Meta.textContent = "Generating HTML webpage...";
+      els.step3Meta.textContent = "Running EN, FR, ES in parallel...";
+      els.step4Meta.textContent = "Approve all 3 HTML artifacts";
 
       try {
         const res = await fetch("/api/workflow/resume", {
@@ -684,30 +833,174 @@
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Failed to resume workflow");
 
+        state.pages = data.pages || {};
+        state.selectedLang = "en";
+        state.selectedView = "preview";
         updateInspector(data);
 
-        els.previewFrame.srcdoc = data.webpage_html;
-        els.htmlSourceBox.textContent = data.webpage_html;
         els.finalTextBox.textContent = data.final_document;
-        els.openOutputLink.href = data.output_url;
+        els.finalHeading.textContent = "Step 4: Human Gate 2 — Final Approval of All 3 HTML Artifacts";
         els.resultSubtitle.textContent = data.human_edited
-          ? "Built from your edited document and saved to output/latest.html."
-          : "Built from the approved draft and saved to output/latest.html.";
+          ? "All 3 parallel agents built pages from your edited document. Review EN, FR, and ES below before final approval."
+          : "All 3 parallel agents built pages from the approved draft. Review EN, FR, and ES below before final approval.";
+
+        els.finalApprovedBanner.classList.add("hidden");
+        els.finalApprovalBox.classList.remove("hidden");
+        els.approvalNoteInput.value = "";
+        renderSelectedPage();
 
         els.panelHuman.classList.add("hidden");
-        els.panelResult.classList.remove("hidden");
-        setStepStates("done", "done", "done");
-        els.step3Meta.textContent = "Webpage generated";
+        els.panelFinal.classList.remove("hidden");
+
+        state.busy = false;
+        setStepStates("done", "done", "done", "waiting", 4);
+        els.step3Meta.textContent = "EN, FR & ES built in parallel";
+        els.step4Meta.textContent = "Paused — awaiting final approval";
       } catch (err) {
+        state.busy = false;
         showError(err.message);
-        setStepStates("done", "waiting", "");
-        els.step3Meta.textContent = "Build standalone HTML page";
+        setStepStates("done", "waiting", "", "", 2);
+        els.step3Meta.textContent = "EN, FR & ES HTML pages";
       } finally {
+        state.busy = false;
         els.btnApprove.disabled = false;
         els.btnEdit.disabled = false;
+        els.btnBackToStep1.disabled = false;
         els.btnDone.disabled = false;
         els.btnCancelEdit.disabled = false;
         els.resumeSpinner.classList.add("hidden");
+      }
+    }
+
+    async function approveFinalArtifacts() {
+      showError("");
+      showRewindNotice("");
+      state.busy = true;
+      els.btnApproveFinal.disabled = true;
+      els.approvalNoteInput.disabled = true;
+      els.finalSpinner.classList.remove("hidden");
+
+      try {
+        const res = await fetch("/api/workflow/approve-final", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: state.sessionId,
+            approved: true,
+            note: els.approvalNoteInput.value.trim(),
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "Failed to finalize approval");
+
+        updateInspector(data);
+        els.finalApprovalBox.classList.add("hidden");
+        els.finalHeading.textContent = "Workflow Complete — All 3 HTML Artifacts Approved";
+        const noteSuffix = data.final_approval_note ? ` Note: "${data.final_approval_note}"` : "";
+        els.finalApprovedBanner.innerHTML =
+          `<strong>Approved!</strong> All 3 HTML artifacts (English, French, Spanish) have been approved and saved to <code>output/</code>.${noteSuffix}`;
+        els.finalApprovedBanner.classList.remove("hidden");
+
+        state.busy = false;
+        setStepStates("done", "done", "done", "done", 5);
+        els.step4Meta.textContent = "All 3 artifacts approved";
+      } catch (err) {
+        state.busy = false;
+        showError(err.message);
+      } finally {
+        state.busy = false;
+        els.btnApproveFinal.disabled = false;
+        els.approvalNoteInput.disabled = false;
+        els.finalSpinner.classList.add("hidden");
+      }
+    }
+
+    async function rewindToStep(targetStep) {
+      if (!state.sessionId || state.busy) return;
+      showError("");
+      showRewindNotice("");
+      state.busy = true;
+
+      if (targetStep === 3) {
+        setStepStates("done", "done", "active", "", 3);
+        els.step3Meta.textContent = "Regenerating EN, FR, ES...";
+        els.step4Meta.textContent = "Approve all 3 HTML artifacts";
+        els.btnBackToStep2.disabled = true;
+        els.btnBackToStep3.disabled = true;
+        els.btnApproveFinal.disabled = true;
+      }
+
+      try {
+        const res = await fetch("/api/workflow/rewind", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: state.sessionId, target_step: targetStep }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || `Failed to rewind to Step ${targetStep}`);
+
+        updateInspector(data);
+
+        if (targetStep === 1) {
+          state.invocationId = null;
+          state.originalDraft = "";
+          state.pages = {};
+          els.panelHuman.classList.add("hidden");
+          els.panelFinal.classList.add("hidden");
+          els.panelStart.classList.remove("hidden");
+          state.busy = false;
+          setStepStates("", "", "", "", 1);
+          els.step1Meta.textContent = "~200-word draft";
+          els.step2Meta.textContent = "Approve or Edit → Done";
+          els.step3Meta.textContent = "EN, FR & ES HTML pages";
+          els.step4Meta.textContent = "Approve all 3 HTML artifacts";
+          showRewindNotice("Rewound to Step 1. Update the topic or click Start Workflow to overwrite the draft and all downstream steps.");
+        } else if (targetStep === 2) {
+          state.invocationId = data.invocation_id;
+          state.originalDraft = data.draft_document;
+          state.pages = {};
+          els.draftDisplay.textContent = data.draft_document;
+          els.draftEditor.value = data.draft_document;
+          updateWordCount(data.draft_document);
+          els.panelStart.classList.add("hidden");
+          els.panelFinal.classList.add("hidden");
+          els.panelHuman.classList.remove("hidden");
+          els.reviewMode.classList.remove("hidden");
+          els.editorMode.classList.add("hidden");
+          state.busy = false;
+          setStepStates("done", "waiting", "", "", 2);
+          els.step2Meta.textContent = "Rewound — awaiting human";
+          els.step3Meta.textContent = "EN, FR & ES HTML pages";
+          els.step4Meta.textContent = "Approve all 3 HTML artifacts";
+          showRewindNotice("Rewound to Step 2. Previous HTML pages and final approval were cleared — approve or edit to regenerate all 3 pages and re-approve.");
+        } else if (targetStep === 3) {
+          state.invocationId = data.invocation_id;
+          state.pages = data.pages || {};
+          state.selectedLang = "en";
+          state.selectedView = "preview";
+          els.finalTextBox.textContent = data.final_document;
+          els.finalHeading.textContent = "Step 4: Human Gate 2 — Final Approval of All 3 HTML Artifacts";
+          els.resultSubtitle.textContent = "Regenerated all 3 parallel HTML pages (EN, FR, ES). Review and approve below.";
+          els.finalApprovedBanner.classList.add("hidden");
+          els.finalApprovalBox.classList.remove("hidden");
+          els.approvalNoteInput.value = "";
+          renderSelectedPage();
+          els.panelHuman.classList.add("hidden");
+          els.panelFinal.classList.remove("hidden");
+          state.busy = false;
+          setStepStates("done", "done", "done", "waiting", 4);
+          els.step3Meta.textContent = "EN, FR & ES regenerated";
+          els.step4Meta.textContent = "Paused — awaiting final approval";
+          showRewindNotice("Rewound to Step 3 and overwrote all 3 HTML artifacts. Please review and approve again at Gate 2.");
+        }
+      } catch (err) {
+        state.busy = false;
+        showError(err.message);
+      } finally {
+        state.busy = false;
+        els.btnBackToStep2.disabled = false;
+        els.btnBackToStep3.disabled = false;
+        els.btnApproveFinal.disabled = false;
       }
     }
 
@@ -718,7 +1011,7 @@
     });
 
     els.btnApprove.addEventListener("click", () => {
-      resumeWorkflow(state.originalDraft, false);
+      resumeDraftGate(state.originalDraft, false);
     });
 
     els.btnEdit.addEventListener("click", () => {
@@ -746,33 +1039,52 @@
         return;
       }
       const wasChanged = editedText !== state.originalDraft.trim();
-      resumeWorkflow(editedText, wasChanged);
+      resumeDraftGate(editedText, wasChanged);
+    });
+
+    els.btnApproveFinal.addEventListener("click", approveFinalArtifacts);
+    els.btnBackToStep1.addEventListener("click", () => rewindToStep(1));
+    els.btnBackToStep2.addEventListener("click", () => rewindToStep(2));
+    els.btnBackToStep3.addEventListener("click", () => rewindToStep(3));
+
+    [els.step1Card, els.step2Card, els.step3Card].forEach((card) => {
+      card.addEventListener("click", () => {
+        const target = Number(card.dataset.step);
+        if (card.classList.contains("clickable")) {
+          rewindToStep(target);
+        }
+      });
+    });
+
+    document.querySelectorAll("#langTabs .tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedLang = btn.dataset.lang;
+        renderSelectedPage();
+      });
+    });
+
+    document.querySelectorAll("#viewTabs .tab-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.selectedView = btn.dataset.view;
+        renderSelectedPage();
+      });
     });
 
     els.btnRestart.addEventListener("click", () => {
       showError("");
+      showRewindNotice("");
       state.sessionId = null;
       state.invocationId = null;
       state.originalDraft = "";
-      els.panelResult.classList.add("hidden");
+      state.pages = {};
+      els.panelFinal.classList.add("hidden");
       els.panelHuman.classList.add("hidden");
       els.panelStart.classList.remove("hidden");
-      setStepStates("", "", "");
+      setStepStates("", "", "", "", 1);
       els.step1Meta.textContent = "~200-word draft";
       els.step2Meta.textContent = "Approve or Edit → Done";
-      els.step3Meta.textContent = "Build standalone HTML page";
-    });
-
-    // Result tabs
-    document.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        document.querySelectorAll(".tab-btn").forEach((b) => b.classList.remove("active"));
-        btn.classList.add("active");
-        const tab = btn.dataset.tab;
-        els.tabPreview.classList.toggle("hidden", tab !== "preview");
-        els.tabSource.classList.toggle("hidden", tab !== "source");
-        els.tabPassedText.classList.toggle("hidden", tab !== "passedText");
-      });
+      els.step3Meta.textContent = "EN, FR & ES HTML pages";
+      els.step4Meta.textContent = "Approve all 3 HTML artifacts";
     });
 
     checkHealth();

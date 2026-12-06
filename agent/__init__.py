@@ -1,21 +1,31 @@
 from .workflow import (
     APP_NAME,
+    FINAL_APPROVAL_TOOL_NAME,
     HUMAN_GATE_TOOL_NAME,
+    LANGUAGES,
+    FinalApprovalGateAgent,
+    HumanReviewGateAgent,
     app,
     create_workflow_app,
+    final_approval_agent,
     human_review_agent,
+    multilingual_webpage_agents,
     root_agent,
-    webpage_agent,
     writer_agent,
 )
 
 __all__ = [
     "APP_NAME",
+    "FINAL_APPROVAL_TOOL_NAME",
     "HUMAN_GATE_TOOL_NAME",
+    "LANGUAGES",
+    "FinalApprovalGateAgent",
+    "HumanReviewGateAgent",
     "app",
     "create_workflow_app",
+    "final_approval_agent",
     "human_review_agent",
+    "multilingual_webpage_agents",
     "root_agent",
-    "webpage_agent",
     "writer_agent",
 ]

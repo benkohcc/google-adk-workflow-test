@@ -1,17 +1,18 @@
-# Google ADK Workflow — Human-in-the-Loop Proof of Concept
+# Google ADK Workflow — Parallel & Multi-Gate Human-in-the-Loop POC
 
-A lightweight proof-of-concept demonstrating how to use **Google ADK (Agent Development Kit)** in Python as a deterministic workflow orchestrator that passes shared context sequentially between **AI sub-agents and a human-in-the-loop (HITL) approval & editing gate**.
+A lightweight proof-of-concept demonstrating how to use **Google ADK (Agent Development Kit)** in Python as a deterministic workflow orchestrator that combines **sequential execution**, **parallel fan-out**, **multiple human-in-the-loop (HITL) gates**, **shared `session.state` context**, and **step rewind with state overwriting**.
 
 ---
 
 ## Purpose
 
-Multi-step agent workflows often need a human to review, approve, or directly edit an AI-generated artifact before downstream agents act on it. This project demonstrates a clean, reusable ADK pattern for:
+Multi-step agentic workflows often need humans to review, edit, and sign off at multiple checkpoints while running independent AI tasks in parallel—and occasionally rewinding to an earlier step to revise and overwrite downstream outputs. This project demonstrates a clean, reusable ADK pattern for:
 
-- **Deterministic multi-step orchestration** using ADK's `SequentialAgent` (no LLM guessing what step runs next).
-- **Native pause & resume** using ADK's `ResumabilityConfig(is_resumable=True)` and `long_running_tool_ids` interrupts.
-- **Sequential shared context passing** from **Agent 1 → Human → Agent 2** via `session.state`, preserving human edits verbatim without unintended LLM rewriting.
-- **Interactive inspection** via a lightweight FastAPI + single-page HTML/JS web UI with a live ADK Session State & Event Inspector.
+- **Deterministic orchestration** using ADK's `SequentialAgent` + `ParallelAgent` (no LLM guessing what runs next).
+- **Multi-gate pause & resume** using `ResumabilityConfig(is_resumable=True)` and `long_running_tool_ids` interrupts (pausing twice on the same `invocation_id`).
+- **Parallel multilingual generation** running 3 `LlmAgent`s concurrently (English, French, Spanish) that all read from shared `session.state`.
+- **Verbatim shared context passing** from **Agent 1 → Human Gate 1 → 3 Parallel Agents → Human Gate 2**.
+- **Step rewind** allowing the user to jump back to Step 1, Step 2, or Step 3, clearing downstream state and forcing all subsequent phases to re-run and overwrite prior outputs.
 
 ---
 
@@ -21,49 +22,60 @@ Multi-step agent workflows often need a human to review, approve, or directly ed
 
 ```mermaid
 flowchart LR
-    Start["User enters topic<br/>POST /api/workflow/start"] --> S1["Step 1: writer_agent<br/>(LlmAgent)"]
-    S1 -- "output_key='draft_document'<br/>→ session.state" --> S2["Step 2: human_review_agent<br/>(Custom BaseAgent)"]
-    S2 -- "Emits long_running_tool_ids<br/>Pauses SequentialAgent" --> UI{"Human Gate UI"}
-    UI -- "Approve & Continue" --> Resume["POST /api/workflow/resume<br/>Resumes same invocation_id"]
-    UI -- "Edit Document → Done" --> Resume
-    Resume -- "EventActions(state_delta)<br/>→ session.state['final_document']" --> S3["Step 3: webpage_agent<br/>(LlmAgent)"]
-    S3 -- "Injects {final_document}<br/>output_key='webpage_html'" --> Out["Live Preview +<br/>output/latest.html"]
+    Start["Enter topic<br/>POST /api/workflow/start"] --> S1["Step 1: writer_agent<br/>(LlmAgent)"]
+    S1 -- "draft_document" --> S2["Step 2: human_review_agent<br/>(Gate 1 — BaseAgent)"]
+    S2 -- "Pause (long_running_tool_ids)" --> UI1{"Gate 1 UI:<br/>Approve or Edit → Done"}
+    UI1 -- "POST /api/workflow/resume<br/>→ final_document" --> P["Step 3: ParallelAgent"]
+    subgraph Parallel ["3 Parallel Webpage Agents"]
+        P --> EN["webpage_agent_en<br/>(English HTML)"]
+        P --> FR["webpage_agent_fr<br/>(French HTML)"]
+        P --> ES["webpage_agent_es<br/>(Spanish HTML)"]
+    end
+    EN & FR & ES -- "webpage_html_{en,fr,es}" --> S4["Step 4: final_approval_agent<br/>(Gate 2 — BaseAgent)"]
+    S4 -- "Pause (long_running_tool_ids)" --> UI2{"Gate 2 UI:<br/>Review EN/FR/ES & Approve"}
+    UI2 -- "POST /api/workflow/approve-final" --> Done["Approved & Saved<br/>output/latest_{en,fr,es}.html"]
 ```
 
 ### Step-by-Step Lifecycle
 
 1. **Step 1 — `writer_agent` (`LlmAgent`)**
-   - Takes the topic entered in the UI (defaults to *"Why Roger Federer is the greatest tennis player in history"*).
-   - Calls Gemini (`gemini-3.5-flash-lite` by default) to write a ~200-word essay.
-   - Automatically writes its output into shared session state via `output_key="draft_document"`.
+   - Takes any topic entered in the UI (defaults to *"Why Roger Federer is the greatest tennis player in history"*).
+   - Calls Gemini (`gemini-3.5-flash-lite` by default) to draft a ~200-word essay and writes it to `session.state["draft_document"]` via `output_key`.
 
-2. **Step 2 — `human_review_agent` (`HumanReviewGateAgent`, a custom `BaseAgent`)**
-   - Because the ADK `App` is configured with `ResumabilityConfig(is_resumable=True)`, `SequentialAgent` writes a checkpoint before entering `human_review_agent`.
-   - On initial entry, `human_review_agent` reads `draft_document` from `session.state` and emits an ADK `Event` with `long_running_tool_ids={call_id}` and a matching `FunctionCall`.
-   - `SequentialAgent` detects the interrupt (`ctx.should_pause_invocation(event) == True`) and **pauses immediately**—`webpage_agent` does not run yet.
-   - The web UI displays the draft with two choices:
-     - **Approve & Continue** — forwards the draft unchanged.
-     - **Edit Document → Done** — opens a document editor so the human can modify the text before sending it onward.
-   - When the human submits, the backend calls `runner.run_async(..., invocation_id=paused_invocation_id, new_message=FunctionResponse(...))`.
-   - ADK reloads its checkpoint (skipping `writer_agent`), completes `human_review_agent`, and commits the human's exact text verbatim into `session.state["final_document"]` via `EventActions(state_delta=...)`.
+2. **Step 2 — `human_review_agent` (Gate 1 — `HumanReviewGateAgent`)**
+   - Pauses the `SequentialAgent` invocation via `long_running_tool_ids` (`human_review_gate`).
+   - In the UI, the human can **Approve** the draft as-is or click **Edit Document** to modify it and click **Done**.
+   - Resuming the paused `invocation_id` writes the verbatim text into `session.state["final_document"]` via `EventActions(state_delta=...)`.
 
-3. **Step 3 — `webpage_agent` (`LlmAgent`)**
-   - `SequentialAgent` automatically advances to `webpage_agent`.
-   - ADK injects `{final_document}` directly from `session.state` into `webpage_agent`'s prompt template.
-   - Gemini converts the exact approved/edited document into a styled, standalone HTML5 page (`output_key="webpage_html"`).
-   - The server saves the result to `output/page_<session_id>.html` (and `output/latest.html`) and renders a live preview in the browser alongside the raw HTML source and ADK event trace.
+3. **Step 3 — `multilingual_webpage_agents` (`ParallelAgent`)**
+   - Runs three `LlmAgent`s **concurrently**, each reading `{final_document}` from `session.state`:
+     - `webpage_agent_en` → English HTML5 page (`webpage_html_en`)
+     - `webpage_agent_fr` → French HTML5 page (`webpage_html_fr`)
+     - `webpage_agent_es` → Spanish HTML5 page (`webpage_html_es`)
+   - Saves all 3 HTML artifacts to `output/page_<session_id>_{en,fr,es}.html` and `output/latest_{en,fr,es}.html`.
+
+4. **Step 4 — `final_approval_agent` (Gate 2 — `FinalApprovalGateAgent`)**
+   - Pauses a second time on the same `invocation_id` via `long_running_tool_ids` (`final_html_approval_gate`) after all 3 parallel agents finish.
+   - The UI displays language tabs (**English**, **Français**, **Español**) with live `<iframe>` previews and raw HTML source.
+   - Clicking **Approve All 3 HTML Artifacts** resumes Gate 2 (`POST /api/workflow/approve-final`), commits `final_approval_status="approved"` and `approved_languages=["en", "fr", "es"]`, and completes the workflow.
+
+### Going Back to an Earlier Step (Rewind & Overwrite)
+
+Clicking any completed step in the 4-step stepper (or using the **← Back to Step 1**, **← Back to Step 2**, or **↻ Re-run Step 3** buttons) calls `POST /api/workflow/rewind`:
+
+- **Rewind to Step 1**: Returns to the topic input; starting again clears all prior state (`draft_document`, `final_document`, all 3 HTML pages, and final approval) and re-runs Steps 1 → 4.
+- **Rewind to Step 2**: Clears `final_document`, `webpage_html_{en,fr,es}`, and `final_approval_status` via `state_delta`, starts a fresh ADK invocation at `human_review_agent` on the same `session_id`, and requires progressing through Steps 2 → 3 → 4 again.
+- **Rewind to Step 3**: Clears `webpage_html_{en,fr,es}` and `final_approval_status`, re-runs all 3 parallel agents, overwrites the HTML files, and pauses at Gate 2 for re-approval.
 
 ---
 
-## Where Does the Document Live?
+## Where Do the Documents Live?
 
-In this POC, `server.py` uses ADK's `InMemorySessionService()`, so `draft_document`, `final_document`, and workflow checkpoints live in Python memory while a run is active, and the final HTML is written to disk in `output/` upon completion.
+In this POC, `server.py` uses ADK's `InMemorySessionService()`, so `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, and checkpoints live in Python memory while the server is running, and the 3 HTML files are written to `output/`.
 
-For production apps where humans may approve hours or days later, swap `InMemorySessionService()` for:
-- **`DatabaseSessionService`** (SQLite / PostgreSQL) or **`VertexAiSessionService`** to persist `session.state` and checkpoints across restarts with zero changes to `agent/workflow.py`.
-- **ADK `ArtifactService`** (e.g., `GcsArtifactService`) for large or versioned binary/text files.
+For production apps where humans approve asynchronously (hours/days later), swap `InMemorySessionService()` for **`DatabaseSessionService`** (SQLite / PostgreSQL) or **`VertexAiSessionService`**—zero changes needed in `agent/workflow.py`.
 
-For a deeper dive into ADK shared context, pause/resume internals, and reusable blueprints (`LoopAgent` reject/revise loops, `ParallelAgent` pre-review fan-out, multi-gate pipelines), see [`ADK_WORKFLOW_GUIDE.md`](./ADK_WORKFLOW_GUIDE.md).
+For a deeper architectural walkthrough and blueprints for other projects, see [`ADK_WORKFLOW_GUIDE.md`](./ADK_WORKFLOW_GUIDE.md).
 
 ---
 
@@ -73,11 +85,11 @@ For a deeper dive into ADK shared context, pause/resume internals, and reusable 
 .
 ├── agent/
 │   ├── __init__.py
-│   └── workflow.py          # SequentialAgent, writer_agent, HumanReviewGateAgent, webpage_agent, App
-├── server.py                # FastAPI server wrapping ADK Runner (/start, /resume, /health, /output)
+│   └── workflow.py          # SequentialAgent, ParallelAgent (EN/FR/ES), HumanReviewGateAgent, FinalApprovalGateAgent, App
+├── server.py                # FastAPI server wrapping ADK Runners (/start, /resume, /approve-final, /rewind, /health, /output)
 ├── static/
-│   └── index.html           # Single-page UI: topic input, 3-step tracker, Approve/Edit editor, live preview, state inspector
-├── test_workflow.py         # Offline smoke tests verifying ADK pause/resume for both Approve and Edit paths
+│   └── index.html           # Single-page UI: topic input, clickable 4-step stepper, editor, EN/FR/ES preview, Gate 2, state inspector
+├── test_workflow.py         # Offline smoke tests verifying Gate 1, 3 parallel agents, Gate 2, and rewind state overwriting
 ├── ADK_WORKFLOW_GUIDE.md    # Detailed architectural guide & patterns for future ADK projects
 ├── pyproject.toml           # Python dependencies (google-adk, fastapi, uvicorn, python-dotenv)
 └── .env.example             # Environment variable template (GEMINI_API_KEY, GEMINI_MODEL)
@@ -112,15 +124,16 @@ GEMINI_MODEL=gemini-3.5-flash-lite
 uv run uvicorn server:app --reload
 ```
 Open [http://127.0.0.1:8000](http://127.0.0.1:8000) in your browser:
-1. Enter any topic (or keep the Roger Federer default) and click **Start Workflow**.
-2. Review the generated draft at Step 2—click **Approve & Continue** or **Edit Document** → **Done & Send to Next Step**.
-3. Inspect the live generated webpage and expand the **ADK Session State & Event Inspector** to see `session_id`, `invocation_id`, and event transitions.
+1. Enter a topic and click **Start Workflow**.
+2. At **Gate 1**, approve the draft or click **Edit Document** → **Done**.
+3. Wait for the **3 parallel webpage agents (EN, FR, ES)** to finish, then inspect all 3 language tabs at **Gate 2** and click **Approve All 3 HTML Artifacts**.
+4. Try clicking an earlier step in the 4-step stepper to rewind, overwrite downstream outputs, and progress through the phases again.
 
 ---
 
 ## Offline Verification (No API Key Required)
 
-Run the included smoke test to verify `SequentialAgent` pause/resume mechanics and verbatim state passing offline using deterministic stub agents:
+Run the included smoke tests to verify Gate 1 pause/resume, 3-agent parallel execution, Gate 2 final approval, and Step 2 rewind/overwriting offline:
 
 ```bash
 uv run python test_workflow.py
