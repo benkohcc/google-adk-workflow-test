@@ -12,7 +12,9 @@ Multi-step agentic workflows often need humans to review, edit, and sign off at 
 - **Multi-gate pause & resume** using `ResumabilityConfig(is_resumable=True)` and `long_running_tool_ids` interrupts (pausing twice on the same `invocation_id`).
 - **Parallel multilingual generation** running 3 `LlmAgent`s concurrently (English, French, Spanish) that all read from shared `session.state`.
 - **Verbatim shared context passing** from **Agent 1 → Human Gate 1 → 3 Parallel Agents → Human Gate 2**.
-- **Interactive 3-Engine UI & Live Activity Log**: Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the header while watching a **real-time Running Activity Log** (streamed via SSE and persisted to `output/workflow_audit.jsonl`) in a full-height right sidebar showing **Step**, **Actor**, **Content** (expandable text / versioned HTML links), and **Timestamp** for every generation, approval, and rewind.
+- **Interactive 3-Engine UI, Live Activity Log & Versioned Artifacts**: Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the header while using the full-height tabbed right sidebar:
+  - **Activity Log** tab — real-time SSE stream (`/api/audit-log/stream`, persisted to `output/workflow_audit.jsonl`) showing **Step**, **Actor**, **Content** (expandable text / HTML links), and **Timestamp** immediately on every step transition.
+  - **Artifacts** tab — lists each generated file (`draft_essay.txt`, `approved_document.txt`, `webpage_{en,fr,es}.html`) once without duplicating rows, increments versions (`v1`, `v2`, ...) on rewind/regeneration, defaults to opening the latest version, provides a version pulldown for older versions, and displays the latest update timestamp.
 
 ---
 
@@ -81,27 +83,49 @@ Under the hood, the three engines handle **state and rewind** very differently:
 
 Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the top-right header of the UI to run the identical 4-step workflow on any engine and inspect the live trace in the bottom drawer.
 
-| Dimension | ADK v1 (`agent/workflow.py`) | ADK 2.x Workflow (`agent/adk2_workflow.py`) | LangGraph (`agent/langgraph_workflow.py`) |
-| :--- | :--- | :--- | :--- |
-| **Orchestration Model** | Nested `SequentialAgent` + `ParallelAgent` *(deprecated in ADK 2.x)* | Graph-based `Workflow` with `START`, `Edge(..., route=...)`, and `JoinNode` | `StateGraph` with explicit nodes, edges, and conditional routing |
-| **Shared State** | Untyped `session.state` dict (`output_key`, `state_delta`, `{key}` templating) | `ctx.state` + `output_key` + optional `state_schema` / `input_schema` / `output_schema` | Typed `WorkflowState(TypedDict)` merged per node |
-| **HITL Pause / Resume** | `ResumabilityConfig` + `long_running_tool_ids` → `FunctionResponse` | Native `RequestInput` + `@node(rerun_on_resume=True)` + `ctx.resume_inputs` | `MemorySaver` + `interrupt(payload)` → `Command(resume=...)` |
-| **Parallel Fan-Out / Join** | `ParallelAgent(sub_agents=[en, fr, es])` | Parallel `Edge`s + `JoinNode` (natively supports loop re-runs!) | Parallel edges converging on `final_approval_agent` |
-| **Rewind / Time-Travel** | Application-layer: `start_step` sub-pipelines + manual `clear_delta` | **Native in-graph back-edges** (`route="rewind_step2"` / `"rerun_step3"`) on 1 `invocation_id` | **Native Git-like checkpoint tree**: fork from any past `checkpoint_id` (even post-completion) |
-| **Agent Harness** | Full ADK harness (callbacks, `ArtifactService`, `CredentialService`, `adk web`/`eval`, MCP/A2A, Vertex AI) | Full ADK harness + per-node `RetryConfig` & `timeout` | Lean workflow engine (pair with LangSmith / custom harness) |
+| Category | ADK 1.x (`agent/workflow.py`) | ADK 2.x (`agent/adk2_workflow.py`) | LangGraph (`agent/langgraph_workflow.py`) | Winner & Why |
+| :--- | :--- | :--- | :--- | :--- |
+| **Workflow Control Flow** *(branching, loops, parallel fan-in)* | Rigid tree (`SequentialAgent` / `ParallelAgent`); no conditional routing; deprecated in 2.16+ | Explicit graph with `Edge(..., route=...)`, cycles, and loop-aware `JoinNode` | Explicit graph with conditional edges, `Send()` dynamic fan-out, and arbitrary cycles | **Tie: ADK 2.x & LangGraph** — both support native graphs, loops, and parallel fan-in; LangGraph has a slight edge for mature dynamic fan-out (`Send()`). |
+| **HITL Pause & Resume** | Works via `ResumabilityConfig` + custom `BaseAgent` emitting `long_running_tool_ids` (verbose) | Clean `RequestInput` + `@node(rerun_on_resume=True)` + `ctx.resume_inputs` | Cleanest: 1-line `interrupt(payload)` + `Command(resume=...)` | **LangGraph** — fewest moving parts (`interrupt()` + `Command(resume=...)`) without tracking `invocation_id` or `interrupt_id` pairs. |
+| **Shared Context & State Typing** | Untyped `session.state` dict; convenient `output_key` + `{key}` prompt templating | `ctx.state` + `output_key` + optional `state_schema` / `input_schema` / `output_schema` | Strongly typed `TypedDict` / Pydantic `State` + reducers; explicit Python reads | **Tie: ADK 2.x & LangGraph** — ADK 2.x wins on zero-boilerplate `{key}` prompt templating; LangGraph wins on strict state typing and reducers. |
+| **Mid-Run Rewind** *(while paused at Gate 1/2)* | Application-layer: 3 sliced `start_step` runners + manual `clear_delta` | **Native** in-graph back-edges (`route="rewind_step2"` / `"rerun_step3"`) on 1 `invocation_id` | **Native** checkpoint time-travel (`aget_state_history` + `aupdate_state`) | **Tie: ADK 2.x & LangGraph** — both eliminate manual `start_step` slicing and `clear_delta` maintenance while a run is active. |
+| **Post-Completion Rewind & Time-Travel** | Application-layer: new invocation + `start_step` + manual `clear_delta` | Application-layer: `invocation_id` terminates on completion (needs `entry_router` + `state_delta`) | **Native**: every past `checkpoint_id` stays addressable forever; supports Git-like branching | **LangGraph** — the only option where past checkpoints stay reopenable and forkable after reaching `END` with zero extra routing code. |
+| **Email HITL & "Decline" Routing** | Clunky: `SequentialAgent` has no native Decline branch | Clean: `route="decline"` ends or loops back to auto-revise | Cleanest: conditional edge or `Command(goto=...)`, plus only `thread_id` needed in DB | **LangGraph** — only `thread_id` needs to be stored per approval token, and Decline routes cleanly even with post-end reopenability. |
+| **Session & Mid-Flight Crash Recovery** | Good with `DatabaseSessionService` (tracks per-branch `end_of_agents`) | Good with `DatabaseSessionService` + per-node `RetryConfig` & `timeout` | Excellent with `PostgresSaver` (every super-step is an atomic checkpoint) | **Tie: ADK 2.x & LangGraph** — both persist checkpoints to Postgres and skip completed work on resume; ADK 2.x adds built-in per-node retries/timeouts. |
+| **Agent Harness Batteries** *(guardrails, artifacts, OAuth, evals, Dev UI, Live audio/video, MCP/A2A)* | Full open-source ADK harness + Vertex AI Agent Engine | Full open-source ADK harness + per-node retries/timeouts + Vertex AI | Lean workflow engine only (harness requires custom code or LangSmith / LangGraph Platform) | **ADK 2.x** — ships guardrails, versioned artifacts, OAuth credentials, `adk web`/`eval`, Gemini Live, and MCP/A2A out of the box in OSS. |
+| **Multi-Model & Cloud Portability** | Gemini/GCP-first (other models via LiteLLM) | Gemini/GCP-first (other models via LiteLLM) | First-class across OpenAI, Anthropic, Gemini, Bedrock, and local models | **LangGraph** — vendor-neutral by design with first-class integrations across all major LLM providers and clouds. |
+| **Future-Proofness** | Deprecated in `google-adk 2.16+` | Active future of Google ADK *(still maturing—e.g. cannot yet nest inside `LlmAgent`)* | Mature, battle-tested in production | **LangGraph** *(today)* / **ADK 2.x** *(on GCP)* — LangGraph is production-hardened today; ADK 2.x is the forward-looking path for GCP/Gemini shops. |
+
+### Summary Pros & Cons
+
+- **ADK 1.x (`SequentialAgent` + `ParallelAgent`)**
+  - **Pros:** Easy to read for simple linear/parallel pipelines; effortless `output_key` + `{key}` templating; full ADK harness.
+  - **Cons:** Deprecated in ADK 2.x; no conditional routing (awkward for Decline); mid-workflow rewind requires application-layer `start_step` slicing and manual `clear_delta` lists.
+  - **Verdict:** Avoid for new complex workflows—use ADK 2.x `Workflow` instead.
+- **ADK 2.x (`google.adk.workflow.Workflow`)**
+  - **Pros:** Combines graph orchestration (`Edge` routes, `JoinNode`, loops, `RequestInput`, `RetryConfig`) with the full open-source ADK agent harness (guardrails, `ArtifactService`, `CredentialService`, `adk web`/`eval`, Gemini Live, MCP/A2A, Vertex AI). Native mid-run rewind on 1 `invocation_id`.
+  - **Cons:** Linear session history (no Git-like checkpoint branching); post-completion rewind requires application-layer routing; newer API still maturing.
+  - **Verdict:** Best choice for **Gemini / Google Cloud** apps that want one unified open-source agent harness + graph workflows.
+- **LangGraph (`StateGraph`)**
+  - **Pros:** Best-in-class workflow engine—cleanest HITL (`interrupt()`), native per-node checkpointing, effortless mid-run *and* post-completion time-travel/branching across any number of complex processes with zero `clear_delta` code, and multi-vendor LLM portability.
+  - **Cons:** Workflow engine only, not a full open-source agent harness—you build your own OAuth/artifact/guardrail plumbing (or adopt LangSmith / LangGraph Platform).
+  - **Verdict:** Best choice for platforms running **many diverse, complex business workflows** where arbitrary branching, multi-model flexibility, and universal rewind/time-travel are top priorities.
 
 ---
 
 ## UI Screenshots
 
-### 1. Start Screen — 3-Engine Toggle, 4-Step Stepper & Full-Height Activity Log
-![Start Screen — 3-engine toggle, topic input, 4-step stepper with 3 stacked parallel agents, and Running Activity Log sidebar](./docs/images/01-start-screen.png)
+### 1. Start Screen — 3-Engine Toggle, 4-Step Stepper & Tabbed Right Sidebar
+![Start Screen — 3-engine toggle, topic input, 4-step stepper with 3 stacked parallel agents, and tabbed Activity Log / Artifacts sidebar](./docs/images/01-start-screen.png)
 
 ### 2. Step 2 — Human Gate 1 (Draft Review, Edit & Real-Time Activity Log)
 ![Human Gate 1 — Generated essay with Approve, Edit Document, Back to Step 1, and live Step 1 log entry](./docs/images/02-human-gate-1.png)
 
 ### 3. Step 4 — Human Gate 2 (3 Parallel EN/FR/ES HTML Pages & Per-Agent Log Entries)
 ![Human Gate 2 — Live preview of generated HTML pages across English, French, and Spanish with per-agent activity log links](./docs/images/03-human-gate-2-preview.png)
+
+### 4. Artifacts Tab — Versioned Files (`v1`, `v2`, ...) with Version Pulldown
+![Artifacts Tab — Versioned files with clickable links, version selector pulldowns showing v2 latest and v1 history, and latest update timestamps](./docs/images/04-artifacts-panel.png)
 
 ---
 
@@ -181,12 +205,34 @@ uv run python test_workflow.py
 
 ---
 
-## Next Steps: Process Recovery & Production Hardening
+## Next Steps: Session Recovery & Email HITL Gateway (All 3 Engines)
 
-Right now, this POC stores ADK sessions (`InMemorySessionService`) and run metadata (`workflow_runs`) in Python memory, so a server crash or restart clears active and paused workflows. Because `ResumabilityConfig(is_resumable=True)` is already enabled on the ADK `App`, making the workflow crash-resilient requires four focused upgrades:
+Right now, this POC keeps workflow sessions (`InMemorySessionService` / `MemorySaver`) and `workflow_runs` in Python memory, so a server crash or restart clears active and paused workflows. Moving to durable session recovery and email-based approvals follows the same production blueprint across all three engines, with only a few engine-specific differences:
 
-1. **Durable Session Storage**: Replace `InMemorySessionService()` in `server.py` with `DatabaseSessionService` (SQLite / PostgreSQL) or `VertexAiSessionService`. ADK automatically persists `session.state`, events, and per-agent checkpoints (including per-branch completion inside `ParallelAgent`, so a crash after EN and FR finish only re-runs ES on resume).
-2. **Persist Run Metadata**: Move `workflow_runs` (`session_id`, `invocation_id`, `call_id`, `runner_step`, `status`) into a database table so paused gates survive restarts.
-3. **Mid-Flight Crash Recovery**: Add a startup recovery sweep or background worker queue (e.g., Cloud Tasks, Celery, or a DB job poller) that detects runs left in `status = "running"` after an unexpected crash and resumes their saved `invocation_id` via `runner.run_async(...)`—or expose a `/api/workflow/{session_id}` status endpoint so the UI can offer a **Resume** action.
-4. **Async Human Notifications (Optional)**: Pair the durable database with single-use review tokens sent via email or Slack (`https://yourapp.com/review/<token>`) so reviewers can approve or edit hours or days later.
+### 1. Session & Crash Recovery Strategy
+
+| Layer | ADK v1 (`SequentialAgent`) | ADK 2.x (`Workflow`) | LangGraph (`StateGraph`) |
+| :--- | :--- | :--- | :--- |
+| **Durable State Store** | `DatabaseSessionService` (SQLite/Postgres) or `VertexAiSessionService` | `DatabaseSessionService` (SQLite/Postgres) or `VertexAiSessionService` | `PostgresSaver` / `SqliteSaver` checkpointer |
+| **Run Metadata Table** | Persist `session_id`, `invocation_id`, `call_id`, `tool_name`, `runner_step`, `status` | Persist `session_id`, `invocation_id`, `interrupt_id`, `status` | Persist `thread_id`, `checkpoint_id`, `status` |
+| **Crash While Paused at Gate** | 100% resumable via saved `invocation_id` + `call_id` | 100% resumable via saved `invocation_id` + `interrupt_id` | 100% resumable via `thread_id` |
+| **Crash Mid-Parallel Step** | ADK tracks per-branch completion (`end_of_agents`); resume skips finished branches | `Workflow` + `JoinNode` tracks completed nodes and resumes unfinished ones | Checkpointer resumes from last completed super-step |
+| **Mid-Flight Auto-Recovery** | Startup sweep / worker queue finds DB rows stuck in `status="running"` and calls `run_async(..., invocation_id=...)` | Same startup sweep / worker queue calling `adk2_runner.run_async(..., invocation_id=...)` | Same startup sweep / worker queue calling `graph.ainvoke(None, config={"configurable": {"thread_id": ...}})` |
+
+### 2. Email Approval Gateway (Quick Links + Full Review Page)
+
+To let reviewers approve/decline via email links **or** navigate to a web page to review and edit:
+
+1. **`hitl_approvals` DB Table**: When any gate pauses, generate a random single-use token (`secrets.token_urlsafe(32)`), store its **SHA-256 hash** alongside the engine's resume IDs, `assignee_email`, `status` (`pending` → `processing` → `approved` / `declined` / `expired`), and `expires_at`.
+2. **Email With Both Paths**: Send an email (via Resend, SES, Postmark, or Gmail SMTP) with 3 links:
+   - **Approve**: `https://yourapp.com/hitl/{token}?intent=approve`
+   - **Decline**: `https://yourapp.com/hitl/{token}?intent=decline`
+   - **Review & Edit**: `https://yourapp.com/hitl/{token}`
+3. **Never Mutate on `GET`**: Enterprise email scanners pre-fetch `GET` links. `?intent=approve|decline` opens a lightweight 1-click confirmation card requiring a `POST` click; `/hitl/{token}` opens the full review/editor UI loaded from durable storage.
+4. **Atomic, Async `POST /hitl/{token}/decision`**: Atomically lock the token (`UPDATE hitl_approvals SET status='processing' WHERE token_hash=$1 AND status='pending' AND expires_at > NOW()`), return `200 OK` immediately, and resume the workflow in a background worker:
+   - **ADK v1**: `runners[runner_step].run_async(..., invocation_id=..., new_message=FunctionResponse(id=call_id, name=tool_name, response=decision))` *(Note: `SequentialAgent` lacks native Decline branching—requires escalating or checking a `declined` flag.)*
+   - **ADK 2.x**: `adk2_runner.run_async(..., invocation_id=..., new_message=FunctionResponse(id=interrupt_id, name="adk_request_input", response=decision))` *(Cleanly routes `route="approve"` vs. `route="decline"` / `"rewind_step2"`.)*
+   - **LangGraph**: `lg_graph.ainvoke(Command(resume=decision), config={"configurable": {"thread_id": thread_id}})` *(Cleanly routes Decline via conditional edge or `Command(goto=...)`, and keeps checkpoints reopenable even after ending.)*
+
+See [`ADK_WORKFLOW_GUIDE.md`](./ADK_WORKFLOW_GUIDE.md) for the full sequence diagram and implementation details.
 

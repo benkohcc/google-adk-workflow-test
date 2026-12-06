@@ -187,13 +187,75 @@ await graph.ainvoke(None, config=forked_config)
 
 ---
 
-## 7. Extending This Pattern to Production Projects
+## 7. Production Implementation Strategy: Session Recovery & Email HITL Gateway
 
-- **Durable Persistence**: Swap `InMemorySessionService()` in [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) for `DatabaseSessionService(db_url=...)` (SQLite/PostgreSQL) or `VertexAiSessionService` so paused workflows survive server restarts and async approvals hours or days later.
-- **Email / Slack Approval Links**: When a gate pauses, store a single-use random `token` mapped to `(session_id, invocation_id, call_id)` in a database and email a link to `https://yourapp.com/review/<token>` (always require a `POST` button click on the page so email link scanners don't auto-approve).
-- **Reject & Revise Loops (`LoopAgent`)**: Wrap `[writer_agent, human_review_agent]` in a `LoopAgent(max_iterations=5)` where rejecting writes `{human_feedback}` to state and approving sets `EventActions(escalate=True)`.
-- **Declarative Config**: Compile a YAML/JSON list of typed steps (`llm`, `human_gate`, `parallel`, `loop`) into ADK agents at runtime so non-code changes can reorder steps or add new gates.
-- **Note on ADK 2.x `Workflow` API**: In `google-adk 2.16+`, `SequentialAgent` and `ParallelAgent` log a deprecation notice in favor of ADK 2.x's newer `Workflow` API. The core concepts here—shared `session.state`, `output_key` / `{state}` templating, `invocation_id` checkpoints, and `long_running_tool_ids` interrupts—carry directly forward.
+### A. Session & Mid-Flight Crash Recovery (ADK v1, ADK 2.x, LangGraph)
+
+In this POC, `InMemorySessionService` (ADK v1 & ADK 2.x), `MemorySaver` (LangGraph), and `workflow_runs` live in Python RAM, so a server crash loses active runs. To make all three engines crash-resilient:
+
+| Recovery Layer | ADK v1 (`SequentialAgent`) | ADK 2.x (`Workflow`) | LangGraph (`StateGraph`) |
+| :--- | :--- | :--- | :--- |
+| **Swap Session / Checkpoint Store** | `DatabaseSessionService(db_url=...)` or `VertexAiSessionService` | `DatabaseSessionService(db_url=...)` or `VertexAiSessionService` | `PostgresSaver` / `SqliteSaver` |
+| **Persist Run Pointer Table** | `session_id`, `invocation_id`, `call_id`, `tool_name`, `runner_step`, `status` | `session_id`, `invocation_id`, `interrupt_id`, `status` | `thread_id`, `checkpoint_id`, `status` |
+| **Crash While Paused at Gate** | 100% resumable from DB checkpoint with zero re-work | 100% resumable from DB checkpoint with zero re-work | 100% resumable from DB checkpoint with zero re-work |
+| **Crash Mid-Parallel Step** | `ParallelAgent` tracks `end_of_agents`; resume skips finished language branches | `Workflow` + `JoinNode` skips already-completed nodes on resume | Resumes from the last committed super-step checkpoint |
+| **Auto-Recover Interrupted LLM Calls** | Startup sweep or worker queue (Cloud Tasks / Celery) finds DB rows in `status="running"` and resumes `invocation_id` | Same startup sweep / worker queue resuming `invocation_id` via `adk2_runner` | Same startup sweep / worker queue calling `graph.ainvoke(None, config)` |
+
+---
+
+### B. Email HITL Gateway (Quick Approve/Decline Links + Full Web Review)
+
+About **90% of an Email HITL Gateway is identical** across ADK v1, ADK 2.x, and LangGraph:
+
+```mermaid
+sequenceDiagram
+    participant WF as Workflow (ADK v1 / ADK 2.x / LangGraph)
+    participant GW as HITL Gateway (FastAPI + DB)
+    participant Mail as Email Provider (Resend / SES / Gmail)
+    participant User as Reviewer
+
+    WF->>GW: Pauses at Gate
+    GW->>GW: Store SHA-256(token) + resume IDs in hitl_approvals
+    GW->>Mail: Send email: Approve | Decline | Review & Edit
+    Mail-->>User: Email arrives
+
+    alt Quick Approve / Decline link in email
+        User->>GW: GET /hitl/{token}?intent=approve
+        Note over GW: Never mutate on GET (defeats email link scanners)
+        GW-->>User: Lightweight 1-click confirmation card
+        User->>GW: POST /hitl/{token}/decision { decision: "approve" }
+    else Full Review & Edit web page
+        User->>GW: GET /hitl/{token}
+        GW-->>User: Full editor / HTML preview UI loaded from durable store
+        User->>GW: POST /hitl/{token}/decision { decision, final_document, note }
+    end
+
+    GW->>GW: Atomic SQL lock: status 'pending' → 'processing'
+    GW-->>User: Instant 200 OK ("Decision recorded")
+    GW->>WF: Background worker resumes workflow
+```
+
+#### Shared Gateway Steps
+1. **`hitl_approvals` table**: Store `token_hash` (SHA-256 of `secrets.token_urlsafe(32)`), `engine`, engine resume IDs, `assignee_email`, `expires_at`, `status` (`pending` | `processing` | `approved` | `declined` | `expired`), and `decision_payload`.
+2. **Safe `GET /hitl/{token}`**: Never resume a workflow on `GET` (enterprise security scanners pre-fetch links). If `?intent=approve|decline` is present, show a 1-click confirmation button; otherwise load the paused content from durable storage and show the full editor/preview UI.
+3. **Atomic, Async `POST /hitl/{token}/decision`**:
+   - Atomically lock: `UPDATE hitl_approvals SET status='processing', decision_payload=$2 WHERE token_hash=$1 AND status='pending' AND expires_at > NOW() RETURNING *`.
+   - Return `200 OK` immediately and enqueue a background worker to run the engine resume (avoiding HTTP timeouts while downstream LLM agents execute).
+   - For high-sensitivity approvals, require SSO login on `/hitl/{token}` and verify `current_user.email == row.assignee_email`.
+
+#### Engine-Specific Resume & "Decline" Handling Inside the Worker
+
+| Engine | Worker Resume Call | Handling "Decline" |
+| :--- | :--- | :--- |
+| **ADK v1** | `runners[row.runner_step].run_async(user_id=..., session_id=row.session_id, invocation_id=row.invocation_id, new_message=FunctionResponse(id=row.call_id, name=row.tool_name, response=decision))` | `SequentialAgent` lacks native conditional branching—set `EventActions(escalate=True)` or a `declined=True` flag checked by downstream steps. |
+| **ADK 2.x** | `adk2_runner.run_async(user_id=..., session_id=row.session_id, invocation_id=row.invocation_id, new_message=FunctionResponse(id=row.interrupt_id, name="adk_request_input", response=decision))` | Native routing: Gate emits `EventActions(route="decline")` to terminate cleanly or loop back to `writer_agent` with `{decline_reason}` to email a `v2` draft. |
+| **LangGraph** | `lg_graph.ainvoke(Command(resume=decision), config={"configurable": {"thread_id": row.session_id}})` | Native conditional edge (or `Command(goto="writer_agent")`) routes Decline anywhere, and historical `checkpoint_id`s remain reopenable even after ending. |
+
+---
+
+### C. Other Production Extensions
+- **Declarative Config**: Compile a YAML/JSON list of typed steps (`llm`, `human_gate`, `parallel`, `loop`) into ADK 2.x `Workflow` or LangGraph `StateGraph` at runtime.
+- **External Work Queues (e.g., Asana)**: Keep ADK / LangGraph + Postgres as the execution & state engine, and sync paused gates to Asana tasks for team visibility, assignment, and SLA reminders.
 
 ---
 
@@ -202,6 +264,6 @@ await graph.ainvoke(None, config=forked_config)
 - [agent/workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/workflow.py) — **ADK v1** implementation (`SequentialAgent`, `ParallelAgent` EN/FR/ES, `HumanReviewGateAgent`, `FinalApprovalGateAgent`, `create_workflow_app(start_step=...)`).
 - [agent/adk2_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/adk2_workflow.py) — **ADK 2.x** graph-based `Workflow` implementation (`Workflow`, `Edge(..., route=...)`, `JoinNode`, `RequestInput`, native rewind routes).
 - [agent/langgraph_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/langgraph_workflow.py) — **LangGraph** implementation (`StateGraph`, `WorkflowState`, `interrupt()`, `MemorySaver`, and checkpoint history trace).
-- [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) — 3-engine FastAPI backend (`/start`, `/resume`, `/approve-final`, `/rewind`), persistent JSONL audit log (`output/workflow_audit.jsonl`), and real-time SSE stream (`/api/audit-log/stream`).
-- [static/index.html](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/static/index.html) — 3-engine toggle (`ADK v1` | `ADK 2.x Workflow` | `LangGraph`), clickable 4-step stepper with 3 stacked parallel boxes, editor, EN/FR/ES preview, Gate 2, full-height live Running Activity Log sidebar, and Event/Route/Checkpoint Inspector.
+- [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) — 3-engine FastAPI backend (`/start`, `/resume`, `/approve-final`, `/rewind`), versioned artifact store (`output/artifacts/`, `/api/artifacts/{session_id}`), persistent JSONL audit log (`output/workflow_audit.jsonl`), and real-time SSE stream (`/api/audit-log/stream`).
+- [static/index.html](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/static/index.html) — 3-engine toggle (`ADK v1` | `ADK 2.x Workflow` | `LangGraph`), clickable 4-step stepper with 3 stacked parallel boxes, editor, EN/FR/ES preview, Gate 2, tabbed full-height right sidebar (**Activity Log** + versioned **Artifacts**), and Event/Route/Checkpoint Inspector.
 - [test_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/test_workflow.py) — Offline smoke tests covering all 3 engines (parallel execution, two HITL gates, and rewind/time-travel).

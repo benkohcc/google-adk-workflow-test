@@ -526,8 +526,109 @@
       flex-direction: column;
       background: var(--surface-2);
       border-left: 1px solid var(--border);
-      padding: 22px 16px 16px;
+      padding: 16px;
       min-width: 0;
+      gap: 12px;
+    }
+    .sidebar-tabs {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 6px;
+      padding: 4px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      flex-shrink: 0;
+    }
+    .sidebar-tab-btn {
+      padding: 7px 10px;
+      border-radius: 7px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .sidebar-tab-btn.active {
+      background: var(--blue);
+      color: #fff;
+    }
+    .artifacts-section {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
+    }
+    .artifacts-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      gap: 8px;
+      margin-bottom: 10px;
+    }
+    .artifacts-list {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      overflow-y: auto;
+      padding-right: 2px;
+    }
+    .artifact-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 8px 10px;
+      border-radius: 8px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+    }
+    .artifact-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .artifact-link {
+      color: #93c5fd;
+      text-decoration: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.78rem;
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      min-width: 0;
+    }
+    .artifact-link:hover {
+      text-decoration: underline;
+      color: #bfdbfe;
+    }
+    .artifact-select {
+      background: var(--surface-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 2px 6px;
+      font-size: 0.72rem;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .artifact-select:focus {
+      outline: none;
+      border-color: var(--blue);
+    }
+    .artifact-meta {
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 0.7rem;
+      color: var(--muted);
+    }
+    .audit-section {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-height: 0;
     }
     .audit-header {
       display: flex;
@@ -895,22 +996,42 @@
     </details>
   </div>
 
-  <!-- Full-Height Right Sidebar: Running Activity & Audit Log -->
-  <aside class="audit-sidebar" aria-label="Running Activity Log">
-    <div class="audit-header">
-      <div>
-        <div style="font-weight:700; font-size:0.98rem;">Running Activity Log</div>
-        <div class="subtitle" style="font-size:0.74rem; margin-top:2px;">Persisted to <code>output/workflow_audit.jsonl</code></div>
-      </div>
-      <div class="btn-row" style="gap:6px;">
-        <button id="btnAuditAll" class="tab-btn active" style="padding:4px 9px; font-size:0.74rem;">All</button>
-        <button id="btnAuditSession" class="tab-btn" style="padding:4px 9px; font-size:0.74rem;">Session</button>
-        <button id="btnAuditClear" class="btn-secondary" style="padding:4px 9px; font-size:0.74rem;">Clear</button>
-      </div>
+  <!-- Full-Height Right Sidebar: Tabbed Artifacts & Activity Log -->
+  <aside class="audit-sidebar" aria-label="Artifacts and Running Activity Log">
+    <div class="sidebar-tabs" role="tablist">
+      <button id="btnSidebarTabLog" class="sidebar-tab-btn active" data-sidebar-tab="log" role="tab">
+        Activity Log (<span id="logTabCount">0</span>)
+      </button>
+      <button id="btnSidebarTabArtifacts" class="sidebar-tab-btn" data-sidebar-tab="artifacts" role="tab">
+        Artifacts (<span id="artifactsTabCount">0</span>)
+      </button>
     </div>
-    <div id="auditList" class="audit-list">
-      <div class="subtitle" style="font-size:0.82rem;">No activity recorded yet.</div>
-    </div>
+
+    <!-- Tab 1: Running Activity Log -->
+    <section id="sidebarTabLog" class="audit-section">
+      <div class="audit-header">
+        <div class="subtitle" style="font-size:0.74rem;">Persisted to <code>output/workflow_audit.jsonl</code></div>
+        <div class="btn-row" style="gap:6px;">
+          <button id="btnAuditAll" class="tab-btn active" style="padding:4px 9px; font-size:0.74rem;">All</button>
+          <button id="btnAuditSession" class="tab-btn" style="padding:4px 9px; font-size:0.74rem;">Session</button>
+          <button id="btnAuditClear" class="btn-secondary" style="padding:4px 9px; font-size:0.74rem;">Clear</button>
+        </div>
+      </div>
+      <div id="auditList" class="audit-list">
+        <div class="subtitle" style="font-size:0.82rem;">No activity recorded yet.</div>
+      </div>
+    </section>
+
+    <!-- Tab 2: Artifacts Panel -->
+    <section id="sidebarTabArtifacts" class="artifacts-section hidden">
+      <div class="artifacts-header">
+        <div class="subtitle" style="font-size:0.74rem;">Versioned files in <code>output/artifacts/</code></div>
+        <span id="artifactsCountPill" class="audit-meta">0 files</span>
+      </div>
+      <div id="artifactsList" class="artifacts-list" style="flex:1;">
+        <div class="subtitle" style="font-size:0.8rem;">No artifacts generated yet.</div>
+      </div>
+    </section>
   </aside>
   </div>
 
@@ -989,6 +1110,14 @@
       inspStatus: document.getElementById("inspStatus"),
       inspEvents: document.getElementById("inspEvents"),
       auditList: document.getElementById("auditList"),
+      artifactsList: document.getElementById("artifactsList"),
+      artifactsCountPill: document.getElementById("artifactsCountPill"),
+      artifactsTabCount: document.getElementById("artifactsTabCount"),
+      logTabCount: document.getElementById("logTabCount"),
+      btnSidebarTabArtifacts: document.getElementById("btnSidebarTabArtifacts"),
+      btnSidebarTabLog: document.getElementById("btnSidebarTabLog"),
+      sidebarTabArtifacts: document.getElementById("sidebarTabArtifacts"),
+      sidebarTabLog: document.getElementById("sidebarTabLog"),
       btnAuditAll: document.getElementById("btnAuditAll"),
       btnAuditSession: document.getElementById("btnAuditSession"),
       btnAuditClear: document.getElementById("btnAuditClear"),
@@ -1050,6 +1179,7 @@
       els.inspStatus.textContent = data.status || "—";
       els.inspEvents.textContent = JSON.stringify(data.events || [], null, 2);
       refreshAuditLog();
+      if (data.session_id) refreshArtifacts(data.session_id);
     }
 
     function escapeHtml(str) {
@@ -1060,12 +1190,92 @@
     }
 
     const auditEntriesCache = [];
+    // Map of artifact key -> artifact record for the active session
+    const artifactsByKey = new Map();
+    // Map of artifact key -> currently selected version number in the pulldown
+    const selectedArtifactVersions = new Map();
+    const ARTIFACT_ORDER = ["draft_essay", "approved_document", "webpage_en", "webpage_fr", "webpage_es"];
+
+    function renderArtifacts() {
+      const items = [];
+      ARTIFACT_ORDER.forEach((k) => {
+        if (artifactsByKey.has(k)) items.push(artifactsByKey.get(k));
+      });
+      artifactsByKey.forEach((v, k) => {
+        if (!ARTIFACT_ORDER.includes(k)) items.push(v);
+      });
+
+      els.artifactsCountPill.textContent = `${items.length} file${items.length === 1 ? "" : "s"}`;
+      els.artifactsTabCount.textContent = String(items.length);
+      if (!items.length) {
+        els.artifactsList.innerHTML = `<div class="subtitle" style="font-size:0.8rem;">No artifacts generated yet.</div>`;
+        return;
+      }
+
+      els.artifactsList.innerHTML = items
+        .map((art) => {
+          const versions = [...(art.versions || [])].sort((a, b) => b.version - a.version);
+          const selectedVerNum = selectedArtifactVersions.get(art.key) || art.latest_version;
+          const activeVer = versions.find((v) => v.version === selectedVerNum) || versions[0];
+          const updatedStr = new Date(art.updated_at).toLocaleTimeString();
+          const optionsHtml = versions
+            .map((v) => {
+              const isLatest = v.version === art.latest_version;
+              const isSelected = v.version === activeVer.version;
+              return `<option value="${v.version}" ${isSelected ? "selected" : ""}>v${v.version}${isLatest ? " (latest)" : ""}</option>`;
+            })
+            .join("");
+
+          return `
+            <div class="artifact-row" data-artifact-key="${escapeHtml(art.key)}">
+              <div class="artifact-top">
+                <a class="artifact-link" href="${escapeHtml(activeVer.url)}" target="_blank" rel="noopener" title="Open ${escapeHtml(art.filename)} (v${activeVer.version})">
+                  ${escapeHtml(art.filename)} &#8599;
+                </a>
+                <select class="artifact-select" data-artifact-select="${escapeHtml(art.key)}" aria-label="Select version for ${escapeHtml(art.filename)}">
+                  ${optionsHtml}
+                </select>
+              </div>
+              <div class="artifact-meta">Updated ${escapeHtml(updatedStr)} &middot; ${versions.length} version${versions.length === 1 ? "" : "s"}</div>
+            </div>`;
+        })
+        .join("");
+
+      els.artifactsList.querySelectorAll("[data-artifact-select]").forEach((sel) => {
+        sel.addEventListener("change", (e) => {
+          const key = sel.dataset.artifactSelect;
+          const chosenVer = Number(e.target.value);
+          selectedArtifactVersions.set(key, chosenVer);
+          renderArtifacts();
+        });
+      });
+    }
+
+    async function refreshArtifacts(sessionId) {
+      if (!sessionId) return;
+      try {
+        const res = await fetch(`/api/artifacts/${encodeURIComponent(sessionId)}`);
+        const data = await res.json();
+        (data.artifacts || []).forEach((art) => {
+          const prev = artifactsByKey.get(art.key);
+          artifactsByKey.set(art.key, art);
+          // When a new version arrives, make it the default selected version!
+          if (!prev || art.latest_version > prev.latest_version) {
+            selectedArtifactVersions.set(art.key, art.latest_version);
+          }
+        });
+        renderArtifacts();
+      } catch {
+        // ignore transient errors
+      }
+    }
 
     function renderAuditEntries() {
       const filtered =
         state.auditFilterSessionOnly && state.sessionId
           ? auditEntriesCache.filter((e) => e.session_id === state.sessionId)
           : auditEntriesCache;
+      els.logTabCount.textContent = String(filtered.length);
       if (!filtered.length) {
         els.auditList.innerHTML = `<div class="subtitle" style="font-size:0.82rem;">No activity recorded yet.</div>`;
         return;
@@ -1146,9 +1356,19 @@
       const es = new EventSource("/api/audit-log/stream");
       es.onmessage = (evt) => {
         try {
-          const entry = JSON.parse(evt.data);
-          if (!auditEntriesCache.some((e) => e.id === entry.id)) {
-            auditEntriesCache.unshift(entry);
+          const payload = JSON.parse(evt.data);
+          if (payload.event_type === "artifact_updated") {
+            if (!state.sessionId || payload.session_id === state.sessionId) {
+              const art = payload.artifact;
+              artifactsByKey.set(art.key, art);
+              // New generation automatically becomes the default selected version!
+              selectedArtifactVersions.set(art.key, art.latest_version);
+              renderArtifacts();
+            }
+            return;
+          }
+          if (!auditEntriesCache.some((e) => e.id === payload.id)) {
+            auditEntriesCache.unshift(payload);
             renderAuditEntries();
           }
         } catch {
@@ -1228,6 +1448,9 @@
       els.inspInvocationId.textContent = "—";
       els.inspStatus.textContent = "—";
       els.inspEvents.textContent = "No workflow run yet.";
+      artifactsByKey.clear();
+      selectedArtifactVersions.clear();
+      renderArtifacts();
     }
 
     async function checkHealth() {
@@ -1609,6 +1832,16 @@
       await fetch("/api/audit-log", { method: "DELETE" });
       auditEntriesCache.length = 0;
       renderAuditEntries();
+    });
+
+    [els.btnSidebarTabArtifacts, els.btnSidebarTabLog].forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab = btn.dataset.sidebarTab;
+        els.btnSidebarTabArtifacts.classList.toggle("active", tab === "artifacts");
+        els.btnSidebarTabLog.classList.toggle("active", tab === "log");
+        els.sidebarTabArtifacts.classList.toggle("hidden", tab !== "artifacts");
+        els.sidebarTabLog.classList.toggle("hidden", tab !== "log");
+      });
     });
 
     applyEngineUI();

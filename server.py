@@ -46,6 +46,8 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
+ARTIFACTS_DIR = OUTPUT_DIR / "artifacts"
+ARTIFACTS_DIR.mkdir(exist_ok=True)
 AUDIT_LOG_PATH = OUTPUT_DIR / "workflow_audit.jsonl"
 
 
@@ -67,6 +69,80 @@ def _load_audit_log() -> list[dict[str, Any]]:
 audit_log: list[dict[str, Any]] = _load_audit_log()
 audit_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
 
+# Per-session versioned artifacts:
+# artifacts_store[session_id][artifact_key] = {
+#   "key": ..., "filename": ..., "media_type": ..., "latest_version": int,
+#   "updated_at": iso_str, "versions": [{"version": int, "timestamp": iso_str, "url": str, "size": int, "actor": str}, ...]
+# }
+artifacts_store: dict[str, dict[str, dict[str, Any]]] = {}
+
+
+def _broadcast_sse(payload: dict[str, Any]) -> None:
+    for q in list(audit_subscribers):
+        try:
+            q.put_nowait(payload)
+        except asyncio.QueueFull:
+            pass
+
+
+def _record_artifact(
+    *,
+    session_id: str,
+    key: str,
+    filename: str,
+    content: str,
+    actor: str,
+    media_type: str = "text/plain",
+) -> dict[str, Any]:
+    """Save a new immutable version (v1, v2, ...) of an artifact and broadcast over SSE."""
+    session_bucket = artifacts_store.setdefault(session_id, {})
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    existing = session_bucket.get(key)
+    next_version = (existing["latest_version"] + 1) if existing else 1
+
+    stem = Path(filename).stem
+    suffix = Path(filename).suffix or ".txt"
+    session_dir = ARTIFACTS_DIR / Path(session_id).name
+    session_dir.mkdir(parents=True, exist_ok=True)
+    disk_name = f"{stem}_v{next_version}{suffix}"
+    disk_path = session_dir / disk_name
+    disk_path.write_text(content, encoding="utf-8")
+
+    url = f"/output/artifacts/{Path(session_id).name}/{disk_name}"
+    version_entry = {
+        "version": next_version,
+        "timestamp": now_iso,
+        "url": url,
+        "size": len(content),
+        "actor": actor,
+    }
+
+    if existing is None:
+        record: dict[str, Any] = {
+            "key": key,
+            "filename": filename,
+            "media_type": media_type,
+            "latest_version": next_version,
+            "updated_at": now_iso,
+            "versions": [version_entry],
+        }
+        session_bucket[key] = record
+    else:
+        existing["latest_version"] = next_version
+        existing["updated_at"] = now_iso
+        existing["versions"].append(version_entry)
+        record = existing
+
+    _broadcast_sse(
+        {
+            "event_type": "artifact_updated",
+            "session_id": session_id,
+            "artifact": record,
+        }
+    )
+    return version_entry
+
 
 def _record_audit(
     *,
@@ -80,6 +156,7 @@ def _record_audit(
     metadata: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     entry: dict[str, Any] = {
+        "event_type": "audit",
         "id": uuid.uuid4().hex[:8],
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "engine": engine,
@@ -94,11 +171,7 @@ def _record_audit(
     audit_log.append(entry)
     with AUDIT_LOG_PATH.open("a", encoding="utf-8") as f:
         f.write(json.dumps(entry) + "\n")
-    for q in list(audit_subscribers):
-        try:
-            q.put_nowait(entry)
-        except asyncio.QueueFull:
-            pass
+    _broadcast_sse(entry)
     return entry
 
 session_service = InMemorySessionService()
@@ -266,6 +339,17 @@ async def stream_audit_log() -> StreamingResponse:
     )
 
 
+@api.get("/api/artifacts/{session_id}")
+async def get_session_artifacts(session_id: str) -> dict[str, Any]:
+    bucket = artifacts_store.get(session_id, {})
+    order = ["draft_essay", "approved_document", "webpage_en", "webpage_fr", "webpage_es"]
+    ordered_list = [bucket[k] for k in order if k in bucket]
+    for k, v in bucket.items():
+        if k not in order:
+            ordered_list.append(v)
+    return {"session_id": session_id, "artifacts": ordered_list}
+
+
 @api.delete("/api/audit-log")
 async def clear_audit_log() -> dict[str, Any]:
     audit_log.clear()
@@ -275,19 +359,25 @@ async def clear_audit_log() -> dict[str, Any]:
 
 
 def _save_language_pages(session_id: str, values: dict[str, Any]) -> dict[str, dict[str, str]]:
-    """Save versioned HTML snapshots (so earlier log entries stay valid after rewinds) + latest."""
-    version_tag = uuid.uuid4().hex[:6]
+    """Save versioned HTML artifacts (v1, v2, ...) + latest pointers."""
     pages: dict[str, dict[str, str]] = {}
     for code, lang_name, _ in LANGUAGES:
         raw_html = str(values.get(f"webpage_html_{code}", ""))
         clean_html = _strip_html_fences(raw_html)
-        filename = f"page_{session_id}_{version_tag}_{code}.html"
-        (OUTPUT_DIR / filename).write_text(clean_html, encoding="utf-8")
         (OUTPUT_DIR / f"latest_{code}.html").write_text(clean_html, encoding="utf-8")
+        ver = _record_artifact(
+            session_id=session_id,
+            key=f"webpage_{code}",
+            filename=f"webpage_{code}.html",
+            content=clean_html,
+            actor=f"webpage_agent_{code}",
+            media_type="text/html",
+        )
         pages[code] = {
             "language": lang_name,
             "html": clean_html,
-            "output_url": f"/output/{filename}",
+            "output_url": ver["url"],
+            "version": str(ver["version"]),
         }
     return pages
 
@@ -419,13 +509,21 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
 
         draft_document = str(session.state.get("draft_document", "")).strip()
         duration_ms = int((time.perf_counter() - t0) * 1000)
+        draft_ver = _record_artifact(
+            session_id=session_id,
+            key="draft_essay",
+            filename="draft_essay.txt",
+            content=draft_document,
+            actor="writer_agent",
+            media_type="text/plain",
+        )
         _record_audit(
             engine="adk2",
             session_id=session_id,
             step="Step 1: Writer Sub-Agent",
             actor="writer_agent",
             action="draft_generated",
-            summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+            summary=f"Generated {len(draft_document.split())}-word draft (v{draft_ver['version']}) on '{topic}'",
             duration_ms=duration_ms,
             metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
         )
@@ -466,13 +564,21 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
         checkpoint_id = snap.config["configurable"]["checkpoint_id"]
         draft_document = str(snap.values.get("draft_document", "")).strip()
         duration_ms = int((time.perf_counter() - t0) * 1000)
+        draft_ver = _record_artifact(
+            session_id=session_id,
+            key="draft_essay",
+            filename="draft_essay.txt",
+            content=draft_document,
+            actor="writer_agent",
+            media_type="text/plain",
+        )
         _record_audit(
             engine="langgraph",
             session_id=session_id,
             step="Step 1: Writer Sub-Agent",
             actor="writer_agent",
             action="draft_generated",
-            summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+            summary=f"Generated {len(draft_document.split())}-word draft (v{draft_ver['version']}) on '{topic}'",
             duration_ms=duration_ms,
             metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
         )
@@ -576,13 +682,21 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
         )
 
     duration_ms = int((time.perf_counter() - t0) * 1000)
+    draft_ver = _record_artifact(
+        session_id=session_id,
+        key="draft_essay",
+        filename="draft_essay.txt",
+        content=draft_document,
+        actor="writer_agent",
+        media_type="text/plain",
+    )
     _record_audit(
         engine="adk",
         session_id=session_id,
         step="Step 1: Writer Sub-Agent",
         actor="writer_agent",
         action="draft_generated",
-        summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+        summary=f"Generated {len(draft_document.split())}-word draft (v{draft_ver['version']}) on '{topic}'",
         duration_ms=duration_ms,
         metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
     )
@@ -635,6 +749,14 @@ async def resume_draft_gate(req: ResumeDraftGateRequest) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Document text cannot be empty.")
 
     engine_name = run_info.get("engine", "adk")
+    approved_ver = _record_artifact(
+        session_id=req.session_id,
+        key="approved_document",
+        filename="approved_document.txt",
+        content=final_text,
+        actor="Human",
+        media_type="text/plain",
+    )
     _record_audit(
         engine=engine_name,
         session_id=req.session_id,
@@ -642,9 +764,9 @@ async def resume_draft_gate(req: ResumeDraftGateRequest) -> dict[str, Any]:
         actor="Human",
         action="gate1_edited" if req.edited else "gate1_approved",
         summary=(
-            f"Edited draft ({len(final_text.split())} words)"
+            f"Edited draft (v{approved_ver['version']}, {len(final_text.split())} words)"
             if req.edited
-            else f"Approved draft as-is ({len(final_text.split())} words)"
+            else f"Approved draft as-is (v{approved_ver['version']}, {len(final_text.split())} words)"
         ),
         metadata={"edited": req.edited, "word_count": len(final_text.split()), "content": final_text},
     )
@@ -1436,13 +1558,17 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
     }
 
 
-@api.get("/output/{filename}")
-async def serve_output(filename: str) -> FileResponse:
-    safe_name = Path(filename).name
-    file_path = OUTPUT_DIR / safe_name
-    if not file_path.exists() or file_path.suffix.lower() != ".html":
-        raise HTTPException(status_code=404, detail="Generated webpage not found.")
-    return FileResponse(file_path, media_type="text/html")
+@api.get("/output/{filepath:path}")
+async def serve_output(filepath: str) -> FileResponse:
+    resolved = (OUTPUT_DIR / filepath).resolve()
+    if not str(resolved).startswith(str(OUTPUT_DIR.resolve())) or not resolved.exists() or not resolved.is_file():
+        raise HTTPException(status_code=404, detail="Generated artifact not found.")
+    suffix = resolved.suffix.lower()
+    if suffix == ".html":
+        return FileResponse(resolved, media_type="text/html")
+    if suffix == ".txt":
+        return FileResponse(resolved, media_type="text/plain; charset=utf-8")
+    raise HTTPException(status_code=404, detail="Unsupported artifact type.")
 
 
 # Export as `app` so `uvicorn server:app --reload` works cleanly.
