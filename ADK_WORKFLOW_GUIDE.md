@@ -109,7 +109,10 @@ In Google ADK, a paused `invocation_id` only moves **forward** through its saved
 
    ```python
    # Example: Rewinding to Step 2 (Human Gate 1)
+   # Carry forward the user's last submitted document so their edits aren't lost.
+   prepopulated_doc = prior_state.get("final_document") or prior_state.get("draft_document")
    clear_delta = {
+       "draft_document": prepopulated_doc,
        "final_document": None,
        "human_edited": False,
        "review_status": "awaiting_human",
@@ -135,7 +138,7 @@ In Google ADK, a paused `invocation_id` only moves **forward** through its saved
 | Rewind Target | Preserved State | Cleared & Overwritten State | Mandatory Re-Run Path |
 | :--- | :--- | :--- | :--- |
 | **Step 1** | `session_id`, prior topic | `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 1 → 2 → 3 → 4 |
-| **Step 2** | `session_id`, `draft_document` | `final_document`, `human_edited`, `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 2 → 3 → 4 |
+| **Step 2** | `session_id`, last submitted `final_document` (pre-populated in Gate 1) | `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 2 → 3 → 4 |
 | **Step 3** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}`, `output/` HTML files, `final_approval_*` | Steps 3 → 4 |
 
 ---

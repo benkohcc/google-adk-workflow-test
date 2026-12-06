@@ -66,7 +66,7 @@ Rewinding calls `POST /api/workflow/rewind` (`{ session_id, target_step }`), cle
 | Rewind Target | What Is Preserved | What Is Cleared & Overwritten | Phases Re-Run |
 | :--- | :--- | :--- | :--- |
 | **Step 1 (Writer)** | `session_id`, prior topic pre-filled | `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 1 → 2 → 3 → 4 |
-| **Step 2 (Gate 1)** | `session_id`, `draft_document` | `final_document`, `human_edited`, `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 2 → 3 → 4 |
+| **Step 2 (Gate 1)** | `session_id`, last submitted `final_document` (pre-populated in Gate 1, falling back to `draft_document`) | `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 2 → 3 → 4 |
 | **Step 3 (Parallel Pages)** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}` (and `output/` HTML files), `final_approval_status`, `approved_languages` | Steps 3 → 4 |
 
 Under the hood, ADK's `invocation_id` only advances forward, so `server.py` keeps three `Runner` instances (`create_workflow_app(start_step=1|2|3)`) sharing the same `session_service`. Rewinding starts a fresh `invocation_id` at `target_step` on the **same `session_id`** while clearing downstream keys via `state_delta`, preserving the full history in the Event Inspector.

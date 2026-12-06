@@ -120,6 +120,96 @@
       display: block;
     }
 
+    /* Step 3: 3 thin parallel agent boxes stacked vertically */
+    .step-parallel-stack {
+      display: flex;
+      flex-direction: column;
+      align-items: stretch;
+      justify-content: space-between;
+      gap: 6px;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      border: none;
+      padding: 0;
+    }
+    .step-parallel-stack.active,
+    .step-parallel-stack.waiting,
+    .step-parallel-stack.done,
+    .step-parallel-stack.clickable:hover {
+      background: transparent;
+      border: none;
+    }
+    .parallel-box {
+      flex: 1;
+      width: 100%;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 0.78rem;
+      transition: border-color 0.2s, background 0.2s, transform 0.15s;
+    }
+    .parallel-box-left {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      min-width: 0;
+    }
+    .parallel-badge {
+      font-size: 0.68rem;
+      font-weight: 700;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .parallel-name {
+      font-weight: 600;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .parallel-status {
+      font-size: 0.7rem;
+      color: var(--muted);
+      flex-shrink: 0;
+    }
+    .step-parallel-stack.active .parallel-box {
+      border-color: var(--blue);
+      background: rgba(59, 130, 246, 0.12);
+    }
+    .step-parallel-stack.active .parallel-badge {
+      background: var(--blue);
+      border-color: var(--blue);
+      color: #fff;
+    }
+    .step-parallel-stack.active .parallel-status {
+      color: #93c5fd;
+    }
+    .step-parallel-stack.done .parallel-box {
+      border-color: var(--accent);
+      background: rgba(16, 185, 129, 0.09);
+    }
+    .step-parallel-stack.done .parallel-badge {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: #052e16;
+    }
+    .step-parallel-stack.done .parallel-status {
+      color: #6ee7b7;
+    }
+    .step-parallel-stack.clickable:hover .parallel-box {
+      border-color: var(--blue);
+      background: rgba(59, 130, 246, 0.16);
+    }
+
     .step-num {
       width: 28px;
       height: 28px;
@@ -431,13 +521,29 @@
           <div class="step-hint">Click to go back &amp; edit draft</div>
         </div>
       </div>
-      <div id="step3Card" class="step" data-step="3">
-        <div class="step-num">3</div>
-        <div>
-          <div class="step-title">3 Parallel Agents</div>
-          <div class="step-meta" id="step3Meta">EN, FR &amp; ES HTML pages</div>
-          <div class="step-hint">Click to regenerate 3 pages</div>
+      <div id="step3Card" class="step step-parallel-stack" data-step="3" title="Step 3: 3 Parallel Webpage Agents">
+        <div class="parallel-box">
+          <div class="parallel-box-left">
+            <span class="parallel-badge">3a</span>
+            <span class="parallel-name">English Agent</span>
+          </div>
+          <span class="parallel-status" data-parallel-status>Idle</span>
         </div>
+        <div class="parallel-box">
+          <div class="parallel-box-left">
+            <span class="parallel-badge">3b</span>
+            <span class="parallel-name">French Agent</span>
+          </div>
+          <span class="parallel-status" data-parallel-status>Idle</span>
+        </div>
+        <div class="parallel-box">
+          <div class="parallel-box-left">
+            <span class="parallel-badge">3c</span>
+            <span class="parallel-name">Spanish Agent</span>
+          </div>
+          <span class="parallel-status" data-parallel-status>Idle</span>
+        </div>
+        <span id="step3Meta" class="hidden">EN, FR &amp; ES HTML pages</span>
       </div>
       <div id="step4Card" class="step" data-step="4">
         <div class="step-num">4</div>
@@ -687,13 +793,21 @@
     function setStepStates(s1, s2, s3, s4, activeStepNum = 1) {
       state.currentStep = activeStepNum;
       [
-        [els.step1Card, s1, 1],
-        [els.step2Card, s2, 2],
-        [els.step3Card, s3, 3],
-        [els.step4Card, s4, 4],
-      ].forEach(([card, cls, stepNum]) => {
+        [els.step1Card, s1, 1, "step"],
+        [els.step2Card, s2, 2, "step"],
+        [els.step3Card, s3, 3, "step step-parallel-stack"],
+        [els.step4Card, s4, 4, "step"],
+      ].forEach(([card, cls, stepNum, baseClass]) => {
         const canRewind = Boolean(state.sessionId) && !state.busy && stepNum < activeStepNum && stepNum <= 3;
-        card.className = "step" + (cls ? ` ${cls}` : "") + (canRewind ? " clickable" : "");
+        card.className = baseClass + (cls ? ` ${cls}` : "") + (canRewind ? " clickable" : "");
+      });
+
+      const parallelLabel =
+        s3 === "active" ? "Running..." :
+        s3 === "done" ? (state.currentStep > 3 ? "Done · Re-run" : "Done") :
+        "Idle";
+      document.querySelectorAll("[data-parallel-status]").forEach((el) => {
+        el.textContent = parallelLabel;
       });
     }
 

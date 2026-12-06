@@ -476,9 +476,19 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
             "events": events_log,
         }
 
-    # Step 2: Clear final_document, 3 HTML pages, and final approval -> pause at Gate 1.
+    # Step 2: Preserve the user's last submitted document (if any) to pre-populate Gate 1,
+    # while clearing downstream HTML pages and final approval -> pause at Gate 1.
     if req.target_step == 2:
+        prior_session = await session_service.get_session(
+            app_name=APP_NAME, user_id=user_id, session_id=req.session_id
+        )
+        prior_state = prior_session.state if prior_session else {}
+        prepopulated_document = str(
+            prior_state.get("final_document") or prior_state.get("draft_document") or ""
+        ).strip()
+
         clear_delta = {
+            "draft_document": prepopulated_document,
             "final_document": None,
             "human_edited": False,
             "review_status": "awaiting_human",
