@@ -1,6 +1,6 @@
-# Google ADK Workflow — Parallel & Multi-Gate Human-in-the-Loop POC
+# ADK v1 vs. ADK 2.x Workflow vs. LangGraph — Parallel & Multi-Gate HITL POC
 
-A lightweight proof-of-concept demonstrating how to use **Google ADK (Agent Development Kit)** in Python as a deterministic workflow orchestrator that combines **sequential execution**, **parallel fan-out**, **multiple human-in-the-loop (HITL) gates**, **shared `session.state` context**, and **step rewind with state overwriting**.
+A lightweight proof-of-concept running **three workflow engines side-by-side** in the **same web UI** with a live engine toggle—**Google ADK v1 (`SequentialAgent`/`ParallelAgent`)**, **Google ADK 2.x (`google.adk.workflow.Workflow`)**, and **LangGraph (`StateGraph`)**—so you can directly compare how each handles sequential execution, parallel fan-out, multiple human-in-the-loop (HITL) gates, shared state, and step rewind / time-travel.
 
 ---
 
@@ -12,7 +12,7 @@ Multi-step agentic workflows often need humans to review, edit, and sign off at 
 - **Multi-gate pause & resume** using `ResumabilityConfig(is_resumable=True)` and `long_running_tool_ids` interrupts (pausing twice on the same `invocation_id`).
 - **Parallel multilingual generation** running 3 `LlmAgent`s concurrently (English, French, Spanish) that all read from shared `session.state`.
 - **Verbatim shared context passing** from **Agent 1 → Human Gate 1 → 3 Parallel Agents → Human Gate 2**.
-- **Step rewind** allowing the user to jump back to Step 1, Step 2, or Step 3, clearing downstream state and forcing all subsequent phases to re-run and overwrite prior outputs.
+- **Interactive 3-Engine UI & Live Activity Log**: Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the header while watching a **real-time Running Activity Log** (streamed via SSE and persisted to `output/workflow_audit.jsonl`) in a full-height right sidebar showing **Step**, **Actor**, **Content** (expandable text / versioned HTML links), and **Timestamp** for every generation, approval, and rewind.
 
 ---
 
@@ -69,20 +69,39 @@ Rewinding calls `POST /api/workflow/rewind` (`{ session_id, target_step }`), cle
 | **Step 2 (Gate 1)** | `session_id`, last submitted `final_document` (pre-populated in Gate 1, falling back to `draft_document`) | `webpage_html_{en,fr,es}`, `final_approval_status`, `approved_languages` | Steps 2 → 3 → 4 |
 | **Step 3 (Parallel Pages)** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}` (and `output/` HTML files), `final_approval_status`, `approved_languages` | Steps 3 → 4 |
 
-Under the hood, ADK's `invocation_id` only advances forward, so `server.py` keeps three `Runner` instances (`create_workflow_app(start_step=1|2|3)`) sharing the same `session_service`. Rewinding starts a fresh `invocation_id` at `target_step` on the **same `session_id`** while clearing downstream keys via `state_delta`, preserving the full history in the Event Inspector.
+Under the hood, the three engines handle **state and rewind** very differently:
+
+- **ADK v1 (`agent/workflow.py`)**: Uses an append-only `Event` log + mutable `session.state` dict. Because `SequentialAgent` only moves forward, `server.py` keeps three sliced `Runner`s (`start_step=1|2|3`) and passes an explicit `clear_delta` to reset downstream keys on the same `session_id`.
+- **ADK 2.x Workflow (`agent/adk2_workflow.py`)**: Uses `google.adk.workflow.Workflow`, `Edge(..., route=...)`, `JoinNode`, and `RequestInput`. Rewinding to Step 1, Step 2, or Step 3 **while paused at a gate** uses **native in-graph back-edges** (`route="rewind_step1" | "rewind_step2" | "rerun_step3"`) on **one single `invocation_id`**—zero sliced sub-pipelines needed. Once the workflow completes, that `invocation_id` terminates (post-completion rewind requires starting a new invocation and routing/seeding state in the application layer).
+- **LangGraph (`agent/langgraph_workflow.py`)**: Uses a typed `WorkflowState` and a Git-like **immutable checkpoint tree** (`MemorySaver`) saved after every node. Rewinding uses **native checkpoint time-travel** (`aget_state_history()` + `aupdate_state()` on a past `checkpoint_id`) to fork a new branch—works both mid-run and post-completion.
+
+---
+
+## 3-Engine Comparison: ADK v1 vs. ADK 2.x Workflow vs. LangGraph
+
+Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the top-right header of the UI to run the identical 4-step workflow on any engine and inspect the live trace in the bottom drawer.
+
+| Dimension | ADK v1 (`agent/workflow.py`) | ADK 2.x Workflow (`agent/adk2_workflow.py`) | LangGraph (`agent/langgraph_workflow.py`) |
+| :--- | :--- | :--- | :--- |
+| **Orchestration Model** | Nested `SequentialAgent` + `ParallelAgent` *(deprecated in ADK 2.x)* | Graph-based `Workflow` with `START`, `Edge(..., route=...)`, and `JoinNode` | `StateGraph` with explicit nodes, edges, and conditional routing |
+| **Shared State** | Untyped `session.state` dict (`output_key`, `state_delta`, `{key}` templating) | `ctx.state` + `output_key` + optional `state_schema` / `input_schema` / `output_schema` | Typed `WorkflowState(TypedDict)` merged per node |
+| **HITL Pause / Resume** | `ResumabilityConfig` + `long_running_tool_ids` → `FunctionResponse` | Native `RequestInput` + `@node(rerun_on_resume=True)` + `ctx.resume_inputs` | `MemorySaver` + `interrupt(payload)` → `Command(resume=...)` |
+| **Parallel Fan-Out / Join** | `ParallelAgent(sub_agents=[en, fr, es])` | Parallel `Edge`s + `JoinNode` (natively supports loop re-runs!) | Parallel edges converging on `final_approval_agent` |
+| **Rewind / Time-Travel** | Application-layer: `start_step` sub-pipelines + manual `clear_delta` | **Native in-graph back-edges** (`route="rewind_step2"` / `"rerun_step3"`) on 1 `invocation_id` | **Native Git-like checkpoint tree**: fork from any past `checkpoint_id` (even post-completion) |
+| **Agent Harness** | Full ADK harness (callbacks, `ArtifactService`, `CredentialService`, `adk web`/`eval`, MCP/A2A, Vertex AI) | Full ADK harness + per-node `RetryConfig` & `timeout` | Lean workflow engine (pair with LangSmith / custom harness) |
 
 ---
 
 ## UI Screenshots
 
-### 1. Start Screen & 4-Step Pipeline Stepper
-![Start Screen — Topic input and 4-step pipeline with 3 stacked parallel agents](./docs/images/01-start-screen.png)
+### 1. Start Screen — 3-Engine Toggle, 4-Step Stepper & Full-Height Activity Log
+![Start Screen — 3-engine toggle, topic input, 4-step stepper with 3 stacked parallel agents, and Running Activity Log sidebar](./docs/images/01-start-screen.png)
 
-### 2. Step 2 — Human Gate 1 (Draft Review, Edit & Rewind)
-![Human Gate 1 — Generated essay with Approve, Edit Document, and Back to Step 1 controls](./docs/images/02-human-gate-1.png)
+### 2. Step 2 — Human Gate 1 (Draft Review, Edit & Real-Time Activity Log)
+![Human Gate 1 — Generated essay with Approve, Edit Document, Back to Step 1, and live Step 1 log entry](./docs/images/02-human-gate-1.png)
 
-### 3. Step 4 — Human Gate 2 (3 Parallel EN/FR/ES HTML Pages & Final Approval)
-![Human Gate 2 — Live preview of generated HTML pages across English, French, and Spanish with final approval gate](./docs/images/03-human-gate-2-preview.png)
+### 3. Step 4 — Human Gate 2 (3 Parallel EN/FR/ES HTML Pages & Per-Agent Log Entries)
+![Human Gate 2 — Live preview of generated HTML pages across English, French, and Spanish with per-agent activity log links](./docs/images/03-human-gate-2-preview.png)
 
 ---
 
@@ -102,14 +121,18 @@ For a deeper architectural walkthrough and blueprints for other projects, see [`
 .
 ├── agent/
 │   ├── __init__.py
-│   └── workflow.py          # SequentialAgent, ParallelAgent (EN/FR/ES), HumanReviewGateAgent, FinalApprovalGateAgent, App
-├── server.py                # FastAPI server wrapping ADK Runners (/start, /resume, /approve-final, /rewind, /health, /output)
+│   ├── workflow.py            # ADK v1: SequentialAgent, ParallelAgent (EN/FR/ES), Gate 1 & Gate 2 BaseAgents
+│   ├── adk2_workflow.py       # ADK 2.x: google.adk.workflow.Workflow, JoinNode, RequestInput, native routed rewind loops
+│   └── langgraph_workflow.py  # LangGraph: StateGraph, TypedDict state, interrupt(), MemorySaver time-travel
+├── docs/
+│   └── images/                # UI screenshots embedded in this README
+├── server.py                  # 3-engine FastAPI server (/start, /resume, /approve-final, /rewind, /health, /output)
 ├── static/
-│   └── index.html           # Single-page UI: topic input, clickable 4-step stepper, editor, EN/FR/ES preview, Gate 2, state inspector
-├── test_workflow.py         # Offline smoke tests verifying Gate 1, 3 parallel agents, Gate 2, and rewind state overwriting
-├── ADK_WORKFLOW_GUIDE.md    # Detailed architectural guide & patterns for future ADK projects
-├── pyproject.toml           # Python dependencies (google-adk, fastapi, uvicorn, python-dotenv)
-└── .env.example             # Environment variable template (GEMINI_API_KEY, GEMINI_MODEL)
+│   └── index.html             # Single-page UI: 3-engine toggle, clickable 4-step stepper, editor, EN/FR/ES preview, inspector
+├── test_workflow.py           # Offline smoke tests verifying ADK v1, ADK 2.x Workflow, and LangGraph
+├── ADK_WORKFLOW_GUIDE.md      # Detailed architectural guide comparing ADK v1, ADK 2.x Workflow & LangGraph
+├── pyproject.toml             # Python dependencies (google-adk, langgraph, fastapi, uvicorn, python-dotenv)
+└── .env.example               # Environment variable template (GEMINI_API_KEY, GEMINI_MODEL)
 ```
 
 ---

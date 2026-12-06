@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import os
 import re
+import time
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, AsyncGenerator, Literal
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -19,6 +23,17 @@ from pydantic import BaseModel
 # Load .env before creating the ADK workflow so GEMINI_API_KEY and GEMINI_MODEL are available.
 load_dotenv()
 
+from agent.adk2_workflow import (  # noqa: E402
+    ADK2_APP_NAME,
+    GATE1_INTERRUPT_ID,
+    GATE2_INTERRUPT_ID,
+    create_adk2_workflow,
+)
+from agent.langgraph_workflow import (  # noqa: E402
+    Command,
+    create_langgraph_workflow,
+    get_langgraph_checkpoint_trace,
+)
 from agent.workflow import (  # noqa: E402
     APP_NAME,
     FINAL_APPROVAL_TOOL_NAME,
@@ -31,6 +46,60 @@ BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
 OUTPUT_DIR = BASE_DIR / "output"
 OUTPUT_DIR.mkdir(exist_ok=True)
+AUDIT_LOG_PATH = OUTPUT_DIR / "workflow_audit.jsonl"
+
+
+def _load_audit_log() -> list[dict[str, Any]]:
+    if not AUDIT_LOG_PATH.exists():
+        return []
+    entries: list[dict[str, Any]] = []
+    for line in AUDIT_LOG_PATH.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            entries.append(json.loads(line))
+        except json.JSONDecodeError:
+            continue
+    return entries
+
+
+audit_log: list[dict[str, Any]] = _load_audit_log()
+audit_subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+
+
+def _record_audit(
+    *,
+    engine: str,
+    session_id: str,
+    step: str,
+    actor: str,
+    action: str,
+    summary: str,
+    duration_ms: int | None = None,
+    metadata: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:8],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "engine": engine,
+        "session_id": session_id,
+        "step": step,
+        "actor": actor,
+        "action": action,
+        "summary": summary,
+        "duration_ms": duration_ms,
+        "metadata": metadata or {},
+    }
+    audit_log.append(entry)
+    with AUDIT_LOG_PATH.open("a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\n")
+    for q in list(audit_subscribers):
+        try:
+            q.put_nowait(entry)
+        except asyncio.QueueFull:
+            pass
+    return entry
 
 session_service = InMemorySessionService()
 
@@ -46,15 +115,27 @@ runners: dict[int, Runner] = {
     3: Runner(app=adk_app_3, session_service=session_service),
 }
 
+# ADK 2.x graph-based Workflow runner (uses native Edge routes + JoinNode + RequestInput).
+adk2_workflow, _ = create_adk2_workflow()
+adk2_runner = Runner(
+    node=adk2_workflow,
+    app_name=ADK2_APP_NAME,
+    session_service=session_service,
+)
+
+# LangGraph compiled StateGraph + MemorySaver checkpointer (runs side-by-side with ADK).
+lg_graph, lg_checkpointer, _ = create_langgraph_workflow()
+
 # Tracks paused/completed workflow metadata keyed by session_id.
 workflow_runs: dict[str, dict[str, Any]] = {}
 
-api = FastAPI(title="Google ADK Multi-Gate Parallel Workflow POC")
+api = FastAPI(title="ADK v1 vs. ADK 2.x Workflow vs. LangGraph — HITL POC")
 
 
 class StartWorkflowRequest(BaseModel):
     topic: str = "Why Roger Federer is the greatest tennis player in history"
     session_id: str | None = None
+    engine: Literal["adk", "adk2", "langgraph"] = "adk"
 
 
 class ResumeDraftGateRequest(BaseModel):
@@ -87,14 +168,16 @@ def _strip_html_fences(raw_html: str) -> str:
 
 def _serialize_event(event: Any) -> dict[str, Any]:
     """Extract a concise, human-readable summary of an ADK Event for the UI inspector."""
+    node_info = getattr(event, "node_info", None)
+    actions = getattr(event, "actions", None)
     summary: dict[str, Any] = {
         "author": getattr(event, "author", "unknown"),
+        "node": getattr(node_info, "node_path", None) if node_info else None,
         "invocation_id": getattr(event, "invocation_id", None),
         "branch": getattr(event, "branch", None),
+        "route": getattr(actions, "route", None) if actions else None,
         "long_running_tool_ids": list(getattr(event, "long_running_tool_ids", None) or []),
-        "state_delta_keys": list((event.actions.state_delta or {}).keys())
-        if getattr(event, "actions", None)
-        else [],
+        "state_delta_keys": list((actions.state_delta or {}).keys()) if actions else [],
     }
 
     content = getattr(event, "content", None)
@@ -141,8 +224,121 @@ async def health() -> dict[str, Any]:
         "ok": True,
         "app_name": APP_NAME,
         "model": writer_agent_instance.model,
+        "engines": ["adk", "adk2", "langgraph"],
         "has_api_key": bool(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")),
     }
+
+
+@api.get("/api/audit-log")
+async def get_audit_log(session_id: str | None = None, limit: int = 100) -> dict[str, Any]:
+    entries = audit_log
+    if session_id:
+        entries = [e for e in entries if e.get("session_id") == session_id]
+    return {
+        "entries": list(reversed(entries[-limit:])),
+        "total": len(entries),
+        "log_file": str(AUDIT_LOG_PATH.relative_to(BASE_DIR)),
+    }
+
+
+@api.get("/api/audit-log/stream")
+async def stream_audit_log() -> StreamingResponse:
+    """Server-Sent Events stream pushing every new activity log entry immediately."""
+    queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=200)
+    audit_subscribers.add(queue)
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        try:
+            yield ": connected\n\n"
+            while True:
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=20.0)
+                    yield f"data: {json.dumps(entry)}\n\n"
+                except asyncio.TimeoutError:
+                    yield ": keepalive\n\n"
+        finally:
+            audit_subscribers.discard(queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+@api.delete("/api/audit-log")
+async def clear_audit_log() -> dict[str, Any]:
+    audit_log.clear()
+    if AUDIT_LOG_PATH.exists():
+        AUDIT_LOG_PATH.unlink()
+    return {"ok": True, "entries": []}
+
+
+def _save_language_pages(session_id: str, values: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """Save versioned HTML snapshots (so earlier log entries stay valid after rewinds) + latest."""
+    version_tag = uuid.uuid4().hex[:6]
+    pages: dict[str, dict[str, str]] = {}
+    for code, lang_name, _ in LANGUAGES:
+        raw_html = str(values.get(f"webpage_html_{code}", ""))
+        clean_html = _strip_html_fences(raw_html)
+        filename = f"page_{session_id}_{version_tag}_{code}.html"
+        (OUTPUT_DIR / filename).write_text(clean_html, encoding="utf-8")
+        (OUTPUT_DIR / f"latest_{code}.html").write_text(clean_html, encoding="utf-8")
+        pages[code] = {
+            "language": lang_name,
+            "html": clean_html,
+            "output_url": f"/output/{filename}",
+        }
+    return pages
+
+
+def _page_links(pages: dict[str, dict[str, str]]) -> list[dict[str, str]]:
+    return [
+        {"label": code.upper(), "language": pages[code]["language"], "url": pages[code]["output_url"]}
+        for code, _, _ in LANGUAGES
+        if code in pages
+    ]
+
+
+def _record_language_page_audits(
+    *,
+    engine: str,
+    session_id: str,
+    pages: dict[str, dict[str, str]],
+    total_ms: int,
+    per_lang_ms: dict[str, int] | None = None,
+    regenerated: bool = False,
+) -> None:
+    """Create one individual activity log entry for each parallel language agent (EN, FR, ES)."""
+    verb = "regenerated" if regenerated else "generated"
+    ordered = sorted(
+        LANGUAGES,
+        key=lambda item: (per_lang_ms or {}).get(item[0], total_ms),
+    )
+    step_map = {
+        "en": "Step 3a: English Agent",
+        "fr": "Step 3b: French Agent",
+        "es": "Step 3c: Spanish Agent",
+    }
+    for code, lang_name, _ in ordered:
+        if code not in pages:
+            continue
+        html_len = len(pages[code]["html"])
+        _record_audit(
+            engine=engine,
+            session_id=session_id,
+            step=step_map.get(code, f"Step 3: {lang_name} Agent"),
+            actor=f"webpage_agent_{code}",
+            action=f"page_generated_{code}",
+            summary=f"{verb.capitalize()} {lang_name} HTML page ({html_len:,} chars)",
+            duration_ms=(per_lang_ms or {}).get(code, total_ms),
+            metadata={
+                "agent": f"webpage_agent_{code}",
+                "language": lang_name,
+                "lang_code": code,
+                "links": [{"label": f"Open {lang_name} HTML", "url": pages[code]["output_url"]}],
+            },
+        )
 
 
 @api.post("/api/workflow/start")
@@ -154,9 +350,161 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
     if not topic:
         raise HTTPException(status_code=400, detail="Topic cannot be empty.")
 
+    t0 = time.perf_counter()
+
+    # ---------------- ADK 2.x Graph Workflow Engine ----------------
+    if req.engine == "adk2":
+        user_id = "demo_user"
+        existing_run = workflow_runs.get(req.session_id) if req.session_id else None
+        if (
+            existing_run
+            and req.session_id
+            and existing_run.get("engine") == "adk2"
+            and existing_run.get("paused_interrupt_id")
+        ):
+            session_id = req.session_id
+            inv_id = existing_run["invocation_id"]
+            interrupt_id = existing_run["paused_interrupt_id"]
+            events_log = list(existing_run["events"])
+            try:
+                async for event in adk2_runner.run_async(
+                    user_id=user_id,
+                    session_id=session_id,
+                    invocation_id=inv_id,
+                    new_message=types.Content(
+                        role="user",
+                        parts=[
+                            types.Part(
+                                function_response=types.FunctionResponse(
+                                    id=interrupt_id,
+                                    name="adk_request_input",
+                                    response={"action": "rewind_step1", "topic": topic},
+                                )
+                            )
+                        ],
+                    ),
+                ):
+                    events_log.append(_serialize_event(event))
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"ADK 2.x rewind error: {exc}") from exc
+        else:
+            session_id = f"adk2-{uuid.uuid4().hex[:8]}"
+            events_log = []
+            inv_id = None
+            await session_service.create_session(
+                app_name=ADK2_APP_NAME,
+                user_id=user_id,
+                session_id=session_id,
+            )
+            try:
+                async for event in adk2_runner.run_async(
+                    user_id=user_id,
+                    session_id=session_id,
+                    new_message=types.Content(
+                        role="user",
+                        parts=[types.Part(text=f"Write a ~200-word essay on: {topic}")],
+                    ),
+                    state_delta={"topic": topic},
+                ):
+                    inv_id = event.invocation_id or inv_id
+                    events_log.append(_serialize_event(event))
+            except Exception as exc:
+                raise HTTPException(status_code=500, detail=f"ADK 2.x workflow error: {exc}") from exc
+
+        session = await session_service.get_session(
+            app_name=ADK2_APP_NAME, user_id=user_id, session_id=session_id
+        )
+        if session is None or not inv_id:
+            raise HTTPException(status_code=500, detail="ADK 2.x session not found after start.")
+
+        draft_document = str(session.state.get("draft_document", "")).strip()
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        _record_audit(
+            engine="adk2",
+            session_id=session_id,
+            step="Step 1: Writer Sub-Agent",
+            actor="writer_agent",
+            action="draft_generated",
+            summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+            duration_ms=duration_ms,
+            metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
+        )
+        workflow_runs[session_id] = {
+            "engine": "adk2",
+            "user_id": user_id,
+            "invocation_id": inv_id,
+            "paused_interrupt_id": GATE1_INTERRUPT_ID,
+            "topic": topic,
+            "status": "awaiting_draft_review",
+            "events": events_log,
+        }
+        return {
+            "engine": "adk2",
+            "session_id": session_id,
+            "invocation_id": inv_id,
+            "topic": topic,
+            "status": "awaiting_draft_review",
+            "draft_document": draft_document,
+            "state": {
+                "draft_document": draft_document,
+                "review_status": session.state.get("review_status"),
+                "pending_gate": session.state.get("pending_gate"),
+            },
+            "events": events_log,
+        }
+
+    # ---------------- LangGraph Engine ----------------
+    if req.engine == "langgraph":
+        session_id = f"lg-{uuid.uuid4().hex[:8]}"
+        config = {"configurable": {"thread_id": session_id}}
+        try:
+            await lg_graph.ainvoke({"topic": topic}, config=config)
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"LangGraph workflow error: {exc}") from exc
+
+        snap = await lg_graph.aget_state(config)
+        checkpoint_id = snap.config["configurable"]["checkpoint_id"]
+        draft_document = str(snap.values.get("draft_document", "")).strip()
+        duration_ms = int((time.perf_counter() - t0) * 1000)
+        _record_audit(
+            engine="langgraph",
+            session_id=session_id,
+            step="Step 1: Writer Sub-Agent",
+            actor="writer_agent",
+            action="draft_generated",
+            summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+            duration_ms=duration_ms,
+            metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
+        )
+        trace = await get_langgraph_checkpoint_trace(lg_graph, session_id)
+
+        workflow_runs[session_id] = {
+            "engine": "langgraph",
+            "user_id": "demo_user",
+            "invocation_id": checkpoint_id,
+            "topic": topic,
+            "status": "awaiting_draft_review",
+            "events": trace,
+        }
+
+        return {
+            "engine": "langgraph",
+            "session_id": session_id,
+            "invocation_id": checkpoint_id,
+            "topic": topic,
+            "status": "awaiting_draft_review",
+            "draft_document": draft_document,
+            "state": {
+                "draft_document": draft_document,
+                "next_nodes": list(snap.next or []),
+            },
+            "events": trace,
+        }
+
+    # ---------------- Google ADK Engine ----------------
     user_id = "demo_user"
     existing_run = workflow_runs.get(req.session_id) if req.session_id else None
-    if existing_run and req.session_id:
+    if existing_run and req.session_id and existing_run.get("engine", "adk") == "adk":
         session_id = req.session_id
         events_log: list[dict[str, Any]] = list(existing_run["events"])
     else:
@@ -227,7 +575,20 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
             detail="Workflow did not pause at Gate 1 (human_review_agent) as expected.",
         )
 
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+    _record_audit(
+        engine="adk",
+        session_id=session_id,
+        step="Step 1: Writer Sub-Agent",
+        actor="writer_agent",
+        action="draft_generated",
+        summary=f"Generated {len(draft_document.split())}-word draft on '{topic}'",
+        duration_ms=duration_ms,
+        metadata={"topic": topic, "word_count": len(draft_document.split()), "content": draft_document},
+    )
+
     workflow_runs[session_id] = {
+        "engine": "adk",
         "user_id": user_id,
         "invocation_id": paused_invocation_id,
         "call_id": paused_call_id,
@@ -238,6 +599,7 @@ async def start_workflow(req: StartWorkflowRequest) -> dict[str, Any]:
     }
 
     return {
+        "engine": "adk",
         "session_id": session_id,
         "invocation_id": paused_invocation_id,
         "call_id": paused_call_id,
@@ -271,6 +633,132 @@ async def resume_draft_gate(req: ResumeDraftGateRequest) -> dict[str, Any]:
     final_text = req.final_document.strip()
     if not final_text:
         raise HTTPException(status_code=400, detail="Document text cannot be empty.")
+
+    engine_name = run_info.get("engine", "adk")
+    _record_audit(
+        engine=engine_name,
+        session_id=req.session_id,
+        step="Step 2: Human Gate 1",
+        actor="Human",
+        action="gate1_edited" if req.edited else "gate1_approved",
+        summary=(
+            f"Edited draft ({len(final_text.split())} words)"
+            if req.edited
+            else f"Approved draft as-is ({len(final_text.split())} words)"
+        ),
+        metadata={"edited": req.edited, "word_count": len(final_text.split()), "content": final_text},
+    )
+    t0 = time.perf_counter()
+
+    # ---------------- ADK 2.x Graph Workflow Engine ----------------
+    if run_info.get("engine") == "adk2":
+        events_log = list(run_info["events"])
+        try:
+            async for event in adk2_runner.run_async(
+                user_id=run_info["user_id"],
+                session_id=req.session_id,
+                invocation_id=run_info["invocation_id"],
+                new_message=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id=GATE1_INTERRUPT_ID,
+                                name="adk_request_input",
+                                response={
+                                    "action": "approve",
+                                    "final_document": final_text,
+                                    "edited": req.edited,
+                                },
+                            )
+                        )
+                    ],
+                ),
+            ):
+                events_log.append(_serialize_event(event))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"ADK 2.x resume error: {exc}") from exc
+
+        session = await session_service.get_session(
+            app_name=ADK2_APP_NAME,
+            user_id=run_info["user_id"],
+            session_id=req.session_id,
+        )
+        if session is None:
+            raise HTTPException(status_code=500, detail="ADK 2.x session not found after resume.")
+
+        pages = _save_language_pages(req.session_id, session.state)
+        run_info["last_page_links"] = _page_links(pages)
+        _record_language_page_audits(
+            engine="adk2",
+            session_id=req.session_id,
+            pages=pages,
+            total_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        run_info["paused_interrupt_id"] = GATE2_INTERRUPT_ID
+        run_info["status"] = "awaiting_final_approval"
+        run_info["events"] = events_log
+
+        return {
+            "engine": "adk2",
+            "session_id": req.session_id,
+            "invocation_id": run_info["invocation_id"],
+            "status": "awaiting_final_approval",
+            "human_edited": bool(session.state.get("human_edited", req.edited)),
+            "final_document": str(session.state.get("final_document", final_text)),
+            "pages": pages,
+            "state": {
+                "review_status": session.state.get("review_status"),
+                "human_edited": session.state.get("human_edited"),
+                "final_approval_status": session.state.get("final_approval_status"),
+            },
+            "events": events_log,
+        }
+
+    # ---------------- LangGraph Engine ----------------
+    if run_info.get("engine") == "langgraph":
+        config = {"configurable": {"thread_id": req.session_id}}
+        try:
+            await lg_graph.ainvoke(
+                Command(resume={"final_document": final_text, "edited": req.edited}),
+                config=config,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"LangGraph resume error: {exc}") from exc
+
+        snap = await lg_graph.aget_state(config)
+        checkpoint_id = snap.config["configurable"]["checkpoint_id"]
+        pages = _save_language_pages(req.session_id, snap.values)
+        run_info["last_page_links"] = _page_links(pages)
+        _record_language_page_audits(
+            engine="langgraph",
+            session_id=req.session_id,
+            pages=pages,
+            total_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        trace = await get_langgraph_checkpoint_trace(lg_graph, req.session_id)
+
+        run_info["invocation_id"] = checkpoint_id
+        run_info["status"] = "awaiting_final_approval"
+        run_info["events"] = trace
+
+        return {
+            "engine": "langgraph",
+            "session_id": req.session_id,
+            "invocation_id": checkpoint_id,
+            "status": "awaiting_final_approval",
+            "human_edited": bool(snap.values.get("human_edited", req.edited)),
+            "final_document": str(snap.values.get("final_document", final_text)),
+            "pages": pages,
+            "state": {
+                "review_status": snap.values.get("review_status"),
+                "human_edited": snap.values.get("human_edited"),
+                "next_nodes": list(snap.next or []),
+            },
+            "events": trace,
+        }
+
+    # ---------------- Google ADK Engine ----------------
 
     resume_content = types.Content(
         role="user",
@@ -324,18 +812,14 @@ async def resume_draft_gate(req: ResumeDraftGateRequest) -> dict[str, Any]:
             detail="Workflow did not pause at Gate 2 (final_approval_agent) as expected.",
         )
 
-    pages: dict[str, dict[str, str]] = {}
-    for code, lang_name, _ in LANGUAGES:
-        raw_html = str(session.state.get(f"webpage_html_{code}", ""))
-        clean_html = _strip_html_fences(raw_html)
-        filename = f"page_{req.session_id}_{code}.html"
-        (OUTPUT_DIR / filename).write_text(clean_html, encoding="utf-8")
-        (OUTPUT_DIR / f"latest_{code}.html").write_text(clean_html, encoding="utf-8")
-        pages[code] = {
-            "language": lang_name,
-            "html": clean_html,
-            "output_url": f"/output/{filename}",
-        }
+    pages = _save_language_pages(req.session_id, session.state)
+    run_info["last_page_links"] = _page_links(pages)
+    _record_language_page_audits(
+        engine="adk",
+        session_id=req.session_id,
+        pages=pages,
+        total_ms=int((time.perf_counter() - t0) * 1000),
+    )
 
     run_info["call_id"] = next_call_id
     run_info["status"] = "awaiting_final_approval"
@@ -378,6 +862,105 @@ async def approve_final_gate(req: FinalApprovalRequest) -> dict[str, Any]:
             detail=f"Workflow session is in status '{run_info['status']}', expected 'awaiting_final_approval'.",
         )
 
+    note_suffix = f" (note: {req.note.strip()})" if req.note.strip() else ""
+    _record_audit(
+        engine=run_info.get("engine", "adk"),
+        session_id=req.session_id,
+        step="Step 4: Human Gate 2",
+        actor="Human",
+        action="gate2_approved" if req.approved else "gate2_rejected",
+        summary=f"Approved all 3 HTML artifacts (EN, FR, ES){note_suffix}",
+        metadata={
+            "approved": req.approved,
+            "note": req.note.strip(),
+            "languages": ["en", "fr", "es"],
+            "links": run_info.get("last_page_links", []),
+        },
+    )
+
+    # ---------------- ADK 2.x Graph Workflow Engine ----------------
+    if run_info.get("engine") == "adk2":
+        events_log = list(run_info["events"])
+        try:
+            async for event in adk2_runner.run_async(
+                user_id=run_info["user_id"],
+                session_id=req.session_id,
+                invocation_id=run_info["invocation_id"],
+                new_message=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id=GATE2_INTERRUPT_ID,
+                                name="adk_request_input",
+                                response={
+                                    "action": "approve",
+                                    "approved": req.approved,
+                                    "note": req.note,
+                                },
+                            )
+                        )
+                    ],
+                ),
+            ):
+                events_log.append(_serialize_event(event))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"ADK 2.x final approval error: {exc}") from exc
+
+        session = await session_service.get_session(
+            app_name=ADK2_APP_NAME,
+            user_id=run_info["user_id"],
+            session_id=req.session_id,
+        )
+        if session is None:
+            raise HTTPException(status_code=500, detail="ADK 2.x session not found.")
+
+        run_info["paused_interrupt_id"] = None
+        run_info["status"] = "completed"
+        run_info["events"] = events_log
+
+        return {
+            "engine": "adk2",
+            "session_id": req.session_id,
+            "invocation_id": run_info["invocation_id"],
+            "status": "completed",
+            "final_approval_status": session.state.get("final_approval_status"),
+            "approved_languages": session.state.get("approved_languages", []),
+            "final_approval_note": session.state.get("final_approval_note", ""),
+            "events": events_log,
+        }
+
+    # ---------------- LangGraph Engine ----------------
+    if run_info.get("engine") == "langgraph":
+        config = {"configurable": {"thread_id": req.session_id}}
+        try:
+            await lg_graph.ainvoke(
+                Command(resume={"approved": req.approved, "note": req.note}),
+                config=config,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"LangGraph final approval error: {exc}") from exc
+
+        snap = await lg_graph.aget_state(config)
+        checkpoint_id = snap.config["configurable"]["checkpoint_id"]
+        trace = await get_langgraph_checkpoint_trace(lg_graph, req.session_id)
+
+        run_info["invocation_id"] = checkpoint_id
+        run_info["status"] = "completed"
+        run_info["events"] = trace
+
+        return {
+            "engine": "langgraph",
+            "session_id": req.session_id,
+            "invocation_id": checkpoint_id,
+            "status": "completed",
+            "final_approval_status": snap.values.get("final_approval_status"),
+            "approved_languages": snap.values.get("approved_languages", []),
+            "final_approval_note": snap.values.get("final_approval_note", ""),
+            "events": trace,
+        }
+
+    # ---------------- Google ADK Engine ----------------
     approval_content = types.Content(
         role="user",
         parts=[
@@ -451,6 +1034,227 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
         raise HTTPException(status_code=404, detail="Workflow session not found.")
 
     user_id = run_info["user_id"]
+    t0 = time.perf_counter()
+    engine_name = run_info.get("engine", "adk")
+    mechanism = (
+        "adk2_edge_route"
+        if engine_name == "adk2"
+        else ("langgraph_checkpoint_fork" if engine_name == "langgraph" else "adk_v1_subpipeline")
+    )
+    step_names = {
+        1: "Step 1: Writer Sub-Agent",
+        2: "Step 2: Human Gate 1",
+        3: "Step 3: 3 Parallel Webpage Agents",
+    }
+    step_label = step_names.get(req.target_step, f"Step {req.target_step}")
+    _record_audit(
+        engine=engine_name,
+        session_id=req.session_id,
+        step=f"Rewind → {step_label}",
+        actor="Human",
+        action="rewound",
+        summary=f"Rewound to {step_label} ({mechanism})",
+        metadata={"target_step": req.target_step, "step_name": step_label, "mechanism": mechanism},
+    )
+
+    # ---------------- ADK 2.x Graph Workflow Engine (Native Edge Routes!) ----------------
+    if run_info.get("engine") == "adk2":
+        events_log = list(run_info["events"])
+
+        if req.target_step == 1:
+            run_info["status"] = "rewound_to_start"
+            return {
+                "engine": "adk2",
+                "session_id": req.session_id,
+                "invocation_id": run_info["invocation_id"],
+                "status": "rewound_to_start",
+                "target_step": 1,
+                "topic": run_info.get("topic", ""),
+                "events": events_log,
+            }
+
+        if run_info.get("status") != "awaiting_final_approval":
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "ADK 2.x Workflow uses native in-graph back-edges while paused at Gate 2. "
+                    "Once the workflow has completed, rewind to Step 1 to start a new run "
+                    "(or toggle to LangGraph for post-completion checkpoint time-travel)."
+                ),
+            )
+
+        route_action = "rewind_step2" if req.target_step == 2 else "rerun_step3"
+        try:
+            async for event in adk2_runner.run_async(
+                user_id=user_id,
+                session_id=req.session_id,
+                invocation_id=run_info["invocation_id"],
+                new_message=types.Content(
+                    role="user",
+                    parts=[
+                        types.Part(
+                            function_response=types.FunctionResponse(
+                                id=GATE2_INTERRUPT_ID,
+                                name="adk_request_input",
+                                response={"action": route_action},
+                            )
+                        )
+                    ],
+                ),
+            ):
+                events_log.append(_serialize_event(event))
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"ADK 2.x rewind error: {exc}") from exc
+
+        session = await session_service.get_session(
+            app_name=ADK2_APP_NAME, user_id=user_id, session_id=req.session_id
+        )
+        if session is None:
+            raise HTTPException(status_code=500, detail="ADK 2.x session not found after rewind.")
+
+        if req.target_step == 2:
+            draft_document = str(session.state.get("draft_document", "")).strip()
+            run_info["paused_interrupt_id"] = GATE1_INTERRUPT_ID
+            run_info["status"] = "awaiting_draft_review"
+            run_info["events"] = events_log
+            return {
+                "engine": "adk2",
+                "session_id": req.session_id,
+                "invocation_id": run_info["invocation_id"],
+                "status": "awaiting_draft_review",
+                "target_step": 2,
+                "draft_document": draft_document,
+                "events": events_log,
+            }
+
+        pages = _save_language_pages(req.session_id, session.state)
+        run_info["last_page_links"] = _page_links(pages)
+        _record_language_page_audits(
+            engine="adk2",
+            session_id=req.session_id,
+            pages=pages,
+            total_ms=int((time.perf_counter() - t0) * 1000),
+        )
+        run_info["paused_interrupt_id"] = GATE2_INTERRUPT_ID
+        run_info["status"] = "awaiting_final_approval"
+        run_info["events"] = events_log
+        return {
+            "engine": "adk2",
+            "session_id": req.session_id,
+            "invocation_id": run_info["invocation_id"],
+            "status": "awaiting_final_approval",
+            "target_step": 3,
+            "human_edited": bool(session.state.get("human_edited", False)),
+            "final_document": str(session.state.get("final_document", "")),
+            "pages": pages,
+            "events": events_log,
+        }
+
+    # ---------------- LangGraph Engine (Native Checkpoint Time-Travel) ----------------
+    if run_info.get("engine") == "langgraph":
+        base_config = {"configurable": {"thread_id": req.session_id}}
+        if req.target_step == 1:
+            trace = await get_langgraph_checkpoint_trace(lg_graph, req.session_id)
+            run_info["status"] = "rewound_to_start"
+            return {
+                "engine": "langgraph",
+                "session_id": req.session_id,
+                "invocation_id": None,
+                "status": "rewound_to_start",
+                "target_step": 1,
+                "topic": run_info.get("topic", ""),
+                "events": trace,
+            }
+
+        history = [s async for s in lg_graph.aget_state_history(base_config)]
+
+        if req.target_step == 2:
+            current_snap = await lg_graph.aget_state(base_config)
+            prepopulated = str(
+                current_snap.values.get("final_document")
+                or current_snap.values.get("draft_document")
+                or ""
+            ).strip()
+
+            # Find the exact historical checkpoint right before human_review_agent ran.
+            target_snap = next(
+                (s for s in history if tuple(s.next or ()) == ("human_review_agent",)),
+                None,
+            )
+            if target_snap is None:
+                raise HTTPException(
+                    status_code=500,
+                    detail="Could not locate LangGraph checkpoint before Step 2.",
+                )
+
+            # Native LangGraph time-travel: fork from historical checkpoint with user's last text.
+            forked_config = await lg_graph.aupdate_state(
+                target_snap.config,
+                {"draft_document": prepopulated},
+            )
+            await lg_graph.ainvoke(None, config=forked_config)
+
+            new_snap = await lg_graph.aget_state(base_config)
+            checkpoint_id = new_snap.config["configurable"]["checkpoint_id"]
+            trace = await get_langgraph_checkpoint_trace(lg_graph, req.session_id)
+
+            run_info["invocation_id"] = checkpoint_id
+            run_info["status"] = "awaiting_draft_review"
+            run_info["events"] = trace
+
+            return {
+                "engine": "langgraph",
+                "session_id": req.session_id,
+                "invocation_id": checkpoint_id,
+                "status": "awaiting_draft_review",
+                "target_step": 2,
+                "draft_document": prepopulated,
+                "events": trace,
+            }
+
+        # Step 3: Find historical checkpoint right before the 3 parallel agents ran and replay!
+        parallel_set = {"webpage_agent_en", "webpage_agent_fr", "webpage_agent_es"}
+        target_snap = next(
+            (s for s in history if set(s.next or ()) == parallel_set),
+            None,
+        )
+        if target_snap is None:
+            raise HTTPException(
+                status_code=500,
+                detail="Could not locate LangGraph checkpoint before Step 3.",
+            )
+
+        await lg_graph.ainvoke(None, config=target_snap.config)
+        new_snap = await lg_graph.aget_state(base_config)
+        checkpoint_id = new_snap.config["configurable"]["checkpoint_id"]
+        pages = _save_language_pages(req.session_id, new_snap.values)
+        run_info["last_page_links"] = _page_links(pages)
+        _record_language_page_audits(
+            engine="langgraph",
+            session_id=req.session_id,
+            pages=pages,
+            total_ms=int((time.perf_counter() - t0) * 1000),
+            regenerated=True,
+        )
+        trace = await get_langgraph_checkpoint_trace(lg_graph, req.session_id)
+
+        run_info["invocation_id"] = checkpoint_id
+        run_info["status"] = "awaiting_final_approval"
+        run_info["events"] = trace
+
+        return {
+            "engine": "langgraph",
+            "session_id": req.session_id,
+            "invocation_id": checkpoint_id,
+            "status": "awaiting_final_approval",
+            "target_step": 3,
+            "human_edited": bool(new_snap.values.get("human_edited", False)),
+            "final_document": str(new_snap.values.get("final_document", "")),
+            "pages": pages,
+            "events": trace,
+        }
+
+    # ---------------- Google ADK Engine (Sub-Pipeline + state_delta) ----------------
     events_log: list[dict[str, Any]] = list(run_info["events"])
 
     # Step 1: Return to topic/start panel; restarting will overwrite everything.
@@ -603,18 +1407,15 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
     if session is None or not new_invocation_id or not new_call_id:
         raise HTTPException(status_code=500, detail="Failed to rewind to Step 3.")
 
-    pages: dict[str, dict[str, str]] = {}
-    for code, lang_name, _ in LANGUAGES:
-        raw_html = str(session.state.get(f"webpage_html_{code}", ""))
-        clean_html = _strip_html_fences(raw_html)
-        filename = f"page_{req.session_id}_{code}.html"
-        (OUTPUT_DIR / filename).write_text(clean_html, encoding="utf-8")
-        (OUTPUT_DIR / f"latest_{code}.html").write_text(clean_html, encoding="utf-8")
-        pages[code] = {
-            "language": lang_name,
-            "html": clean_html,
-            "output_url": f"/output/{filename}",
-        }
+    pages = _save_language_pages(req.session_id, session.state)
+    run_info["last_page_links"] = _page_links(pages)
+    _record_language_page_audits(
+        engine="adk",
+        session_id=req.session_id,
+        pages=pages,
+        total_ms=int((time.perf_counter() - t0) * 1000),
+        regenerated=True,
+    )
 
     run_info["invocation_id"] = new_invocation_id
     run_info["call_id"] = new_call_id

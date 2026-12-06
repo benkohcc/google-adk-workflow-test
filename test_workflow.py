@@ -14,6 +14,19 @@ from google.adk.sessions import InMemorySessionService
 from google.genai import types
 from typing_extensions import override
 
+from google.adk.agents.context import Context
+
+from agent.adk2_workflow import (
+    ADK2_APP_NAME,
+    GATE1_INTERRUPT_ID,
+    GATE2_INTERRUPT_ID,
+    create_adk2_workflow,
+)
+from agent.langgraph_workflow import (
+    Command,
+    create_langgraph_workflow,
+    get_langgraph_checkpoint_trace,
+)
 from agent.workflow import (
     FINAL_APPROVAL_TOOL_NAME,
     HUMAN_GATE_TOOL_NAME,
@@ -362,6 +375,235 @@ async def _run_rewind_overwrite_test() -> None:
     assert sess.state["final_approval_status"] == "awaiting_final_approval"
 
 
+async def _run_langgraph_full_and_timetravel_test() -> None:
+    """Verify LangGraph 4-step parallel + 2-gate workflow and native checkpoint time-travel."""
+    call_count = {"writer": 0, "pages": 0}
+
+    async def fake_llm(prompt: str, model: str) -> str:
+        if "APPROVED DOCUMENT:" in prompt:
+            call_count["pages"] += 1
+            doc = prompt.split("APPROVED DOCUMENT:\n", 1)[1].strip()
+            lang = "fr" if "French" in prompt else ("es" if "Spanish" in prompt else "en")
+            return f'<!DOCTYPE html><html lang="{lang}"><body>{doc}</body></html>'
+        call_count["writer"] += 1
+        return "Roger Federer Draft (LangGraph)"
+
+    graph, _, _ = create_langgraph_workflow(llm_call=fake_llm)
+    thread_id = "lg-test-1"
+    cfg = {"configurable": {"thread_id": thread_id}}
+
+    # 1. Start -> pauses at Gate 1
+    await graph.ainvoke({"topic": "Roger Federer"}, config=cfg)
+    snap = await graph.aget_state(cfg)
+    assert snap.values["draft_document"] == "Roger Federer Draft (LangGraph)"
+    assert tuple(snap.next) == ("human_review_agent",)
+    assert "webpage_html_en" not in snap.values
+
+    # 2. Resume Gate 1 -> runs 3 parallel webpage nodes -> pauses at Gate 2
+    await graph.ainvoke(
+        Command(resume={"final_document": "LG VERSION ONE", "edited": True}),
+        config=cfg,
+    )
+    snap = await graph.aget_state(cfg)
+    assert tuple(snap.next) == ("final_approval_agent",)
+    assert call_count["pages"] == 3
+    for code in ("en", "fr", "es"):
+        assert "LG VERSION ONE" in snap.values[f"webpage_html_{code}"]
+
+    # 3. Resume Gate 2 -> completes
+    await graph.ainvoke(
+        Command(resume={"approved": True, "note": "Ship LG v1"}),
+        config=cfg,
+    )
+    snap = await graph.aget_state(cfg)
+    assert snap.values["final_approval_status"] == "approved"
+    assert snap.next == ()
+
+    # 4. Native Time-Travel Rewind to Step 2 (pre-populates LG VERSION ONE, downstream absent!)
+    history = [s async for s in graph.aget_state_history(cfg)]
+    step2_snap = next(s for s in history if tuple(s.next or ()) == ("human_review_agent",))
+    forked_cfg = await graph.aupdate_state(step2_snap.config, {"draft_document": "LG VERSION ONE"})
+    await graph.ainvoke(None, config=forked_cfg)
+    snap = await graph.aget_state(cfg)
+    assert tuple(snap.next) == ("human_review_agent",)
+    assert snap.values["draft_document"] == "LG VERSION ONE"
+    assert "webpage_html_en" not in snap.values, "Historical checkpoint must not contain downstream HTML!"
+
+    # 5. Progress forward from forked Step 2 with LG VERSION TWO -> overwrites all 3 pages
+    await graph.ainvoke(
+        Command(resume={"final_document": "LG VERSION TWO", "edited": True}),
+        config=cfg,
+    )
+    snap = await graph.aget_state(cfg)
+    assert tuple(snap.next) == ("final_approval_agent",)
+    for code in ("en", "fr", "es"):
+        assert "LG VERSION TWO" in snap.values[f"webpage_html_{code}"]
+        assert "LG VERSION ONE" not in snap.values[f"webpage_html_{code}"]
+
+    # 6. Native Time-Travel Rewind to Step 3 -> replays 3 parallel pages without re-running writer!
+    history = [s async for s in graph.aget_state_history(cfg)]
+    step3_snap = next(
+        s for s in history if set(s.next or ()) == {"webpage_agent_en", "webpage_agent_fr", "webpage_agent_es"}
+    )
+    pages_before = call_count["pages"]
+    await graph.ainvoke(None, config=step3_snap.config)
+    assert call_count["pages"] == pages_before + 3
+    assert call_count["writer"] == 1, "Writer must never re-run on Step 2/3 time-travel!"
+    trace = await get_langgraph_checkpoint_trace(graph, thread_id)
+    assert len(trace) >= 5
+
+
+async def _run_adk2_workflow_and_native_rewind_test() -> None:
+    """Verify ADK 2.x graph Workflow (JoinNode + RequestInput + native rewind routes)."""
+    counts = {"writer": 0, "pages": 0}
+
+    def stub_writer(ctx: Context):
+        counts["writer"] += 1
+        draft = f"ADK2 Draft on {ctx.state.get('topic')}"
+        ctx.state["draft_document"] = draft
+        return draft
+
+    def make_stub_page(code: str):
+        def fn(ctx: Context):
+            counts["pages"] += 1
+            html = f'<!DOCTYPE html><html lang="{code}"><body>{ctx.state["final_document"]}</body></html>'
+            ctx.state[f"webpage_html_{code}"] = html
+            return html
+
+        return fn
+
+    wf, _ = create_adk2_workflow(
+        writer_node_override=stub_writer,
+        webpage_nodes_override={c: make_stub_page(c) for c in ("en", "fr", "es")},
+    )
+    ss = InMemorySessionService()
+    runner = Runner(node=wf, app_name=ADK2_APP_NAME, session_service=ss)
+    await ss.create_session(app_name=ADK2_APP_NAME, user_id="u", session_id="adk2-s1")
+
+    # 1. Start -> pauses at Gate 1
+    inv_id = None
+    async for ev in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        new_message=types.Content(role="user", parts=[types.Part(text="start")]),
+        state_delta={"topic": "Roger Federer"},
+    ):
+        inv_id = ev.invocation_id or inv_id
+    assert inv_id and counts["writer"] == 1 and counts["pages"] == 0
+
+    # 2. Resume Gate 1 -> 3 parallel pages + JoinNode -> pauses at Gate 2
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        invocation_id=inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=GATE1_INTERRUPT_ID,
+                        name="adk_request_input",
+                        response={"action": "approve", "final_document": "ADK2 V1", "edited": True},
+                    )
+                )
+            ],
+        ),
+    ):
+        pass
+    assert counts["pages"] == 3
+
+    # 3. Native route='rewind_step2' on the SAME invocation_id -> pre-populates ADK2 V1!
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        invocation_id=inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=GATE2_INTERRUPT_ID,
+                        name="adk_request_input",
+                        response={"action": "rewind_step2"},
+                    )
+                )
+            ],
+        ),
+    ):
+        pass
+    sess = await ss.get_session(app_name=ADK2_APP_NAME, user_id="u", session_id="adk2-s1")
+    assert sess and sess.state["draft_document"] == "ADK2 V1"
+
+    # 4. Resume Gate 1 with ADK2 V2 -> overwrites all 3 pages -> pauses at Gate 2
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        invocation_id=inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=GATE1_INTERRUPT_ID,
+                        name="adk_request_input",
+                        response={"action": "approve", "final_document": "ADK2 V2", "edited": True},
+                    )
+                )
+            ],
+        ),
+    ):
+        pass
+    sess = await ss.get_session(app_name=ADK2_APP_NAME, user_id="u", session_id="adk2-s1")
+    assert sess and counts["pages"] == 6 and counts["writer"] == 1
+    for code in ("en", "fr", "es"):
+        assert "ADK2 V2" in sess.state[f"webpage_html_{code}"]
+        assert "ADK2 V1" not in sess.state[f"webpage_html_{code}"]
+
+    # 5. Native route='rerun_step3' -> re-runs 3 parallel pages -> pauses at Gate 2
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        invocation_id=inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=GATE2_INTERRUPT_ID,
+                        name="adk_request_input",
+                        response={"action": "rerun_step3"},
+                    )
+                )
+            ],
+        ),
+    ):
+        pass
+    assert counts["pages"] == 9 and counts["writer"] == 1
+
+    # 6. Final approval on the SAME invocation_id
+    async for _ in runner.run_async(
+        user_id="u",
+        session_id="adk2-s1",
+        invocation_id=inv_id,
+        new_message=types.Content(
+            role="user",
+            parts=[
+                types.Part(
+                    function_response=types.FunctionResponse(
+                        id=GATE2_INTERRUPT_ID,
+                        name="adk_request_input",
+                        response={"action": "approve", "approved": True, "note": "Ship ADK2!"},
+                    )
+                )
+            ],
+        ),
+    ):
+        pass
+    sess = await ss.get_session(app_name=ADK2_APP_NAME, user_id="u", session_id="adk2-s1")
+    assert sess and sess.state["final_approval_status"] == "approved"
+    assert sess.state["approved_languages"] == ["en", "fr", "es"]
+
+
 async def main() -> None:
     adk_app, pipeline, writer, gate1, parallel, gate2 = create_workflow_app()
     assert adk_app.resumability_config.is_resumable is True
@@ -395,7 +637,13 @@ async def main() -> None:
     print("PASS: Edit path (Gate 1 edits -> 3 parallel EN/FR/ES -> Gate 2 approval)")
 
     await _run_rewind_overwrite_test()
-    print("PASS: Rewind to Step 2 clears & overwrites all 3 HTML pages and requires Gate 2 re-approval")
+    print("PASS: ADK Rewind to Step 2 clears & overwrites all 3 HTML pages and requires Gate 2 re-approval")
+
+    await _run_adk2_workflow_and_native_rewind_test()
+    print("PASS: ADK 2.x Workflow (JoinNode + RequestInput + native rewind_step2 & rerun_step3 on 1 invocation_id)")
+
+    await _run_langgraph_full_and_timetravel_test()
+    print("PASS: LangGraph 4-step parallel + 2-gate + native checkpoint time-travel (Step 2 & Step 3)")
 
     import server  # noqa: F401
 

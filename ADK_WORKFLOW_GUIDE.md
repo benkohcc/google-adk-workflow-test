@@ -141,9 +141,44 @@ In Google ADK, a paused `invocation_id` only moves **forward** through its saved
 | **Step 2** | `session_id`, last submitted `final_document` (pre-populated in Gate 1) | `webpage_html_{en,fr,es}`, `final_approval_*` | Steps 2 → 3 → 4 |
 | **Step 3** | `session_id`, `draft_document`, `final_document` | `webpage_html_{en,fr,es}`, `output/` HTML files, `final_approval_*` | Steps 3 → 4 |
 
+> **Alternative ADK Pattern (1 `invocation_id` per step):** Google ADK 2.x also provides `Runner.rewind_async(rewind_before_invocation_id=...)`, which automatically computes the inverse `state_delta` to roll back an entire invocation. If your application backend owns the outer step-to-step orchestration and runs each phase as its own `invocation_id` on the same `session_id`, `rewind_async` works natively between steps without custom `start_step` runners.
+
 ---
 
-## 5. Choosing a Human Gate Pattern in Your Own Projects
+## 5. Comparing All 3 Engines Side-by-Side (ADK v1 vs. ADK 2.x Workflow vs. LangGraph)
+
+This project implements the exact same 4-step parallel + 2-gate HITL workflow across **three engines** selectable via the top-right UI toggle:
+1. **ADK v1** ([agent/workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/workflow.py)) — `SequentialAgent` + `ParallelAgent` + custom `BaseAgent` gates.
+2. **ADK 2.x Workflow** ([agent/adk2_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/adk2_workflow.py)) — `google.adk.workflow.Workflow` + `Edge(..., route=...)` + `JoinNode` + `RequestInput`.
+3. **LangGraph** ([agent/langgraph_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/langgraph_workflow.py)) — `StateGraph` + `WorkflowState(TypedDict)` + `interrupt()` + `MemorySaver`.
+
+### A. Why ADK 2.x `Workflow` Is a Major Upgrade Over ADK v1
+In `google-adk 2.16+`, `SequentialAgent` and `ParallelAgent` are deprecated in favor of `google.adk.workflow.Workflow`, which brings graph-based orchestration directly into ADK's full agent harness:
+- **Native HITL via `RequestInput`**: `@node(rerun_on_resume=True)` functions simply return `RequestInput(interrupt_id=...)` to pause and read `ctx.resume_inputs[interrupt_id]` on resume.
+- **Native in-graph rewind routes**: Gate 2 emits `EventActions(route="rewind_step2")` or `route="rerun_step3"`, routing directly back to earlier nodes on **one single `invocation_id`**—no `start_step` sub-pipelines or manual `clear_delta` lists needed!
+- **Loop-aware `JoinNode`**: When Gate 2 routes back to Step 2 or Step 3, `JoinNode` automatically waits for all 3 parallel language agents to run again before re-entering Gate 2.
+- **Keeps the full ADK harness**: Unified `adk web` / `adk eval`, callbacks/guardrails, `ArtifactService`, `CredentialService`, per-node `RetryConfig`/`timeout`, MCP/A2A, and Vertex AI deployment.
+
+### B. Session State & Rewind Across All Three Engines
+
+| Aspect | ADK v1 (`SequentialAgent`) | ADK 2.x (`Workflow`) | LangGraph (`StateGraph`) |
+| :--- | :--- | :--- | :--- |
+| **State Shape** | Untyped `session.state` dict | `ctx.state` dict + optional `state_schema` | Typed `WorkflowState(TypedDict)` / Pydantic |
+| **How Rewind Works** | Application-layer: 3 sliced `start_step` runners + manual `clear_delta` | **Native in-graph back-edges** (`route="rewind_step2"` / `"rerun_step3"`) on 1 `invocation_id` | **Native Git-like checkpoint tree**: `aget_state_history()` + `aupdate_state()` forks from any past `checkpoint_id` |
+| **Post-Completion Rewind** | Application-layer: new invocation + `start_step` runner + `clear_delta` | Application-layer: invocation terminates on completion (requires a new invocation + manual routing/state seeding); native back-edges work while paused at a gate | **Supported natively** via historical `checkpoint_id` (both v1 and v2 branches remain addressable) |
+| **Best Fit** | Legacy ADK 1.x apps | New Google ADK / Gemini / GCP projects wanting one unified agent harness + graph control flow | Workflow-heavy, multi-vendor LLM platforms needing arbitrary checkpoint time-travel & branching |
+
+```python
+# LangGraph native time-travel to Step 2 (fork from historical checkpoint_id)
+history = [s async for s in graph.aget_state_history(base_config)]
+step2_snap = next(s for s in history if tuple(s.next or ()) == ("human_review_agent",))
+forked_config = await graph.aupdate_state(step2_snap.config, {"draft_document": prepopulated})
+await graph.ainvoke(None, config=forked_config)
+```
+
+---
+
+## 6. Choosing a Human Gate Pattern in Your Own Projects
 
 | Approach | How It Works | Best For |
 | :--- | :--- | :--- |
@@ -152,7 +187,7 @@ In Google ADK, a paused `invocation_id` only moves **forward** through its saved
 
 ---
 
-## 6. Extending This Pattern to Production Projects
+## 7. Extending This Pattern to Production Projects
 
 - **Durable Persistence**: Swap `InMemorySessionService()` in [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) for `DatabaseSessionService(db_url=...)` (SQLite/PostgreSQL) or `VertexAiSessionService` so paused workflows survive server restarts and async approvals hours or days later.
 - **Email / Slack Approval Links**: When a gate pauses, store a single-use random `token` mapped to `(session_id, invocation_id, call_id)` in a database and email a link to `https://yourapp.com/review/<token>` (always require a `POST` button click on the page so email link scanners don't auto-approve).
@@ -162,9 +197,11 @@ In Google ADK, a paused `invocation_id` only moves **forward** through its saved
 
 ---
 
-## 7. Quick Code Map
+## 8. Quick Code Map
 
-- [agent/workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/workflow.py) — `writer_agent`, `HumanReviewGateAgent`, `ParallelAgent` (EN/FR/ES), `FinalApprovalGateAgent`, and `create_workflow_app(start_step=...)`.
-- [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) — `Runner`s, `InMemorySessionService`, `/start`, `/resume`, `/approve-final`, and `/rewind`.
-- [static/index.html](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/static/index.html) — Clickable 4-step stepper, topic input, Gate 1 editor, EN/FR/ES tabbed preview, Gate 2 approval panel, and Event Inspector.
-- [test_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/test_workflow.py) — Offline tests covering Gate 1, parallel EN/FR/ES execution, Gate 2, and Step 2 rewind overwriting.
+- [agent/workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/workflow.py) — **ADK v1** implementation (`SequentialAgent`, `ParallelAgent` EN/FR/ES, `HumanReviewGateAgent`, `FinalApprovalGateAgent`, `create_workflow_app(start_step=...)`).
+- [agent/adk2_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/adk2_workflow.py) — **ADK 2.x** graph-based `Workflow` implementation (`Workflow`, `Edge(..., route=...)`, `JoinNode`, `RequestInput`, native rewind routes).
+- [agent/langgraph_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/agent/langgraph_workflow.py) — **LangGraph** implementation (`StateGraph`, `WorkflowState`, `interrupt()`, `MemorySaver`, and checkpoint history trace).
+- [server.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/server.py) — 3-engine FastAPI backend (`/start`, `/resume`, `/approve-final`, `/rewind`), persistent JSONL audit log (`output/workflow_audit.jsonl`), and real-time SSE stream (`/api/audit-log/stream`).
+- [static/index.html](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/static/index.html) — 3-engine toggle (`ADK v1` | `ADK 2.x Workflow` | `LangGraph`), clickable 4-step stepper with 3 stacked parallel boxes, editor, EN/FR/ES preview, Gate 2, full-height live Running Activity Log sidebar, and Event/Route/Checkpoint Inspector.
+- [test_workflow.py](file:///Users/benjaminkoh/Documents/Antigravity%20Projects/Google%20ADK%20Workflow%20Test/test_workflow.py) — Offline smoke tests covering all 3 engines (parallel execution, two HITL gates, and rewind/time-travel).
