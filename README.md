@@ -73,6 +73,19 @@ Under the hood, ADK's `invocation_id` only advances forward, so `server.py` keep
 
 ---
 
+## UI Screenshots
+
+### 1. Start Screen & 4-Step Pipeline Stepper
+![Start Screen — Topic input and 4-step pipeline with 3 stacked parallel agents](./docs/images/01-start-screen.png)
+
+### 2. Step 2 — Human Gate 1 (Draft Review, Edit & Rewind)
+![Human Gate 1 — Generated essay with Approve, Edit Document, and Back to Step 1 controls](./docs/images/02-human-gate-1.png)
+
+### 3. Step 4 — Human Gate 2 (3 Parallel EN/FR/ES HTML Pages & Final Approval)
+![Human Gate 2 — Live preview of generated HTML pages across English, French, and Spanish with final approval gate](./docs/images/03-human-gate-2-preview.png)
+
+---
+
 ## Where Do the Documents Live?
 
 In this POC, `server.py` uses ADK's `InMemorySessionService()`, so `draft_document`, `final_document`, `webpage_html_{en,fr,es}`, and checkpoints live in Python memory while the server is running, and the 3 HTML files are written to `output/`.
