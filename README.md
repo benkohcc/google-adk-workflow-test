@@ -43,9 +43,9 @@ flowchart LR
    - Calls Gemini (`gemini-3.5-flash-lite` by default) to draft a ~200-word essay and writes it to `session.state["draft_document"]` via `output_key`.
 
 2. **Step 2 — `human_review_agent` (Gate 1 — `HumanReviewGateAgent`)**
-   - Pauses the `SequentialAgent` invocation via `long_running_tool_ids` (`human_review_gate`).
-   - In the UI, the human can **Approve** the draft as-is or click **Edit Document** to modify it and click **Done**.
-   - Resuming the paused `invocation_id` writes the verbatim text into `session.state["final_document"]` via `EventActions(state_delta=...)`.
+   - Pauses the workflow for human review.
+   - In the UI, the human can **Approve** the draft as-is, **edit manually** via **Edit Document**, or **converse with the AI Editor Agent** in a chat right inside Gate 1 to revise the draft iteratively (each AI edit increments `draft_essay.txt` in the **Artifacts** tab and streams to the **Activity Log**).
+   - Resuming commits the verbatim text into shared state (`final_document`).
 
 3. **Step 3 — `multilingual_webpage_agents` (`ParallelAgent`)**
    - Runs three `LlmAgent`s **concurrently**, each reading `{final_document}` from `session.state`:
@@ -55,8 +55,8 @@ flowchart LR
    - Saves all 3 HTML artifacts to `output/page_<session_id>_{en,fr,es}.html` and `output/latest_{en,fr,es}.html`.
 
 4. **Step 4 — `final_approval_agent` (Gate 2 — `FinalApprovalGateAgent`)**
-   - Pauses a second time on the same `invocation_id` via `long_running_tool_ids` (`final_html_approval_gate`) after all 3 parallel agents finish.
-   - The UI displays language tabs (**English**, **Français**, **Español**) with live `<iframe>` previews and raw HTML source.
+   - Pauses a second time after all 3 parallel agents finish.
+   - The UI displays language tabs (**English**, **Français**, **Español**) with live `<iframe>` previews, raw HTML source, and a **Chat with AI Web Designer** panel that lets you converse with AI to refine styling, layout, or wording on the **current language tab** or **all 3 languages** in parallel (incrementing `webpage_{en,fr,es}.html` versions in the **Artifacts** tab).
    - Clicking **Approve All 3 HTML Artifacts** resumes Gate 2 (`POST /api/workflow/approve-final`), commits `final_approval_status="approved"` and `approved_languages=["en", "fr", "es"]`, and completes the workflow.
 
 ### Going Back to an Earlier Step (Rewind & Overwrite)
@@ -111,6 +111,31 @@ Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the top-ri
   - **Cons:** Workflow engine only, not a full open-source agent harness—you build your own OAuth/artifact/guardrail plumbing (or adopt LangSmith / LangGraph Platform).
   - **Verdict:** Best choice for platforms running **many diverse, complex business workflows** where arbitrary branching, multi-model flexibility, and universal rewind/time-travel are top priorities.
 
+### What "Agent Harness Batteries" Actually Mean (ADK 2.x vs. LangGraph + LangSmith)
+
+| ADK 2.x Feature | What It Means in Practice | What You Do in LangGraph Instead | Does LangSmith Cover It? |
+| :--- | :--- | :--- | :--- |
+| **Guardrails** *(lifecycle callbacks & plugins)* | Standardized hook points (`before_model`, `before_tool`, `Runner` plugins) to enforce PII redaction, policy checks, or tool blocks globally across every agent. *(You still write or call the check logic itself.)* | Centralize LLM/tool calls in a shared Python wrapper, or add explicit `guardrail_node`s in the graph (which also lets failures route to a human or revision loop). | **No** — LangSmith flags issues in traces/evals after the fact rather than blocking inline at runtime. |
+| **Versioned Artifacts** *(`ArtifactService`)* | Built-in `ctx.save_artifact()` / `load_artifact()` with automatic `v0`/`v1`/`v2` versioning in GCS (like the Artifacts panel we built manually in `server.py`). | Build a thin S3/GCS + DB version table (similar to `_record_artifact` in `server.py`). | **No** — LangSmith stores debug traces, not user-facing versioned files. |
+| **Tool OAuth / User Credentials** *(`CredentialService`)* | Pause mid-tool to run an end-user OAuth consent flow (e.g., user's Google Drive or Salesforce), store/refresh tokens, and resume. | Build your own OAuth redirect/token vault or use a tool-auth provider (Arcade, Composio, Auth0). | **No** — LangGraph Platform handles auth *into* your API, not end-user OAuth for downstream tools. |
+| **Dev UI & Evals** *(`adk web` / `adk eval`)* | Visual local trace/state inspector and golden-dataset regression evals bundled free in OSS. | Use **LangSmith + LangGraph Studio**. | **Yes (and better)** — LangSmith + LangGraph Studio are more polished, with SaaS pricing at team scale. |
+| **Live Audio / Video** *(Gemini Live API)* | Real-time bidirectional voice/video streaming on the same agent code. | Wire a separate realtime stack (LiveKit, Pipecat, or Gemini Live SDK). | **No.** |
+| **MCP & A2A** | Plug in external MCP tool servers and expose/call agents via the Agent-to-Agent (A2A) protocol. | MCP is equally easy (`langchain-mcp-adapters`); A2A requires adding a wrapper. | **No** — LangGraph Platform exposes its own Threads/Assistants API rather than A2A. |
+| **Managed Deployment** | One-command deploy to **Vertex AI Agent Engine** with managed sessions/memory/Cloud Trace. | Self-host FastAPI + Postgres, or deploy to **LangGraph Platform**. | **Yes** *(via paid LangGraph Platform)*. |
+
+#### The Honest Bottom Line
+
+If you choose **LangGraph + LangSmith** for **business/document workflows like this POC** (drafting, human review/email gates, parallel generation, rewinding, DB/Asana integrations):
+
+- **What LangSmith completely solves (and improves on):** Observability, debugging, visual graph stepping, and evals.
+- **What you "lose" that is actually trivial to build yourself:** Versioned artifacts (similar to `_record_artifact` in `server.py`) and basic PII/policy guardrails.
+- **What you would genuinely miss (only if you actually need them):**
+  1. Zero-cost self-hosted OSS observability/evals (if you don't want to pay for LangSmith at scale)
+  2. Real-time voice/video (Gemini Live)
+  3. Turnkey per-user OAuth tool flows or enterprise A2A interop on Google Cloud / Vertex AI
+
+If your roadmap is **many complex document/approval workflows with rewind and multi-model flexibility**, you aren't losing anything painful by choosing **LangGraph + LangSmith**. If your roadmap is **GCP/Vertex AI-native enterprise agents with voice, OAuth tools, and free OSS tooling**, **ADK 2.x** saves you real plumbing.
+
 ---
 
 ## UI Screenshots
@@ -118,11 +143,11 @@ Toggle between **ADK v1**, **ADK 2.x Workflow**, and **LangGraph** in the top-ri
 ### 1. Start Screen — 3-Engine Toggle, 4-Step Stepper & Tabbed Right Sidebar
 ![Start Screen — 3-engine toggle, topic input, 4-step stepper with 3 stacked parallel agents, and tabbed Activity Log / Artifacts sidebar](./docs/images/01-start-screen.png)
 
-### 2. Step 2 — Human Gate 1 (Draft Review, Edit & Real-Time Activity Log)
-![Human Gate 1 — Generated essay with Approve, Edit Document, Back to Step 1, and live Step 1 log entry](./docs/images/02-human-gate-1.png)
+### 2. Step 2 — Human Gate 1 (Manual Editor + Conversational AI Editor Chat)
+![Human Gate 1 — Generated essay with Approve, Edit Document, Back to Step 1, Chat with AI Editor, and live Activity Log](./docs/images/02-human-gate-1.png)
 
-### 3. Step 4 — Human Gate 2 (3 Parallel EN/FR/ES HTML Pages & Per-Agent Log Entries)
-![Human Gate 2 — Live preview of generated HTML pages across English, French, and Spanish with per-agent activity log links](./docs/images/03-human-gate-2-preview.png)
+### 3. Step 4 — Human Gate 2 (3 Parallel HTML Pages + Conversational AI Web Designer)
+![Human Gate 2 — Live HTML preview across English, French, and Spanish with Chat with AI Web Designer and per-agent activity log links](./docs/images/03-human-gate-2-preview.png)
 
 ### 4. Artifacts Tab — Versioned Files (`v1`, `v2`, ...) with Version Pulldown
 ![Artifacts Tab — Versioned files with clickable links, version selector pulldowns showing v2 latest and v1 history, and latest update timestamps](./docs/images/04-artifacts-panel.png)

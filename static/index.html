@@ -484,6 +484,61 @@
       background: rgba(245, 158, 11, 0.08);
     }
 
+    /* Conversational AI Editor Chat Box (Gate 1 & Gate 2) */
+    .ai-chat-box {
+      margin-top: 16px;
+      padding: 14px 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(59, 130, 246, 0.4);
+      background: rgba(59, 130, 246, 0.06);
+    }
+    .ai-chat-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+      margin-bottom: 10px;
+    }
+    .ai-chat-messages {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      max-height: 180px;
+      overflow-y: auto;
+      margin-bottom: 10px;
+    }
+    .chat-msg {
+      padding: 8px 11px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      line-height: 1.45;
+      max-width: 92%;
+    }
+    .chat-msg.user {
+      align-self: flex-end;
+      background: rgba(59, 130, 246, 0.22);
+      border: 1px solid rgba(59, 130, 246, 0.45);
+      color: var(--text);
+    }
+    .chat-msg.assistant {
+      align-self: flex-start;
+      background: var(--surface-2);
+      border: 1px solid var(--border);
+      color: var(--text);
+    }
+    .ai-chat-input-row {
+      display: flex;
+      gap: 8px;
+      align-items: center;
+    }
+    .ai-chat-input-row input.text-input {
+      margin-bottom: 0;
+      flex: 1;
+      padding: 9px 12px;
+      font-size: 0.88rem;
+    }
+
     details.inspector {
       background: var(--surface);
       border: 1px solid var(--border);
@@ -908,6 +963,26 @@
         <div class="spinner"></div>
         <span>Resuming ADK <code>invocation_id</code> and running 3 parallel agents (<code>webpage_agent_en</code>, <code>webpage_agent_fr</code>, <code>webpage_agent_es</code>)...</span>
       </div>
+
+      <!-- Gate 1 Conversational AI Editor -->
+      <div class="ai-chat-box">
+        <div class="ai-chat-header">
+          <div>
+            <strong style="font-size:0.9rem;">Chat with AI Editor</strong>
+            <span class="subtitle" style="margin-left:8px; font-size:0.78rem;">Ask AI to revise the draft, or edit manually above</span>
+          </div>
+        </div>
+        <div id="gate1ChatMessages" class="ai-chat-messages"></div>
+        <div class="ai-chat-input-row">
+          <input
+            id="gate1ChatInput"
+            class="text-input"
+            type="text"
+            placeholder="e.g., Make the opening punchier, or add a sentence about Wimbledon..."
+          />
+          <button id="btnGate1ChatSend" class="btn-primary" style="padding:9px 14px; font-size:0.84rem;">Send</button>
+        </div>
+      </div>
     </section>
 
     <!-- Panel 3 & 4: 3 Parallel Pages + Final Human Approval Gate -->
@@ -949,6 +1024,30 @@
       </div>
       <div id="viewPassedText" class="hidden">
         <div id="finalTextBox" class="doc-box"></div>
+      </div>
+
+      <!-- Gate 2 Conversational AI Web Designer -->
+      <div id="gate2ChatBox" class="ai-chat-box">
+        <div class="ai-chat-header">
+          <div>
+            <strong style="font-size:0.9rem;">Chat with AI Web Designer</strong>
+            <span class="subtitle" style="margin-left:8px; font-size:0.78rem;">Refine styling, layout, or wording live before approving</span>
+          </div>
+          <select id="gate2ChatScope" class="artifact-select" aria-label="Target language scope">
+            <option value="current">Current language tab</option>
+            <option value="all">All 3 languages (EN, FR, ES)</option>
+          </select>
+        </div>
+        <div id="gate2ChatMessages" class="ai-chat-messages"></div>
+        <div class="ai-chat-input-row">
+          <input
+            id="gate2ChatInput"
+            class="text-input"
+            type="text"
+            placeholder="e.g., Use a dark Wimbledon green header, or make the typography larger..."
+          />
+          <button id="btnGate2ChatSend" class="btn-primary" style="padding:9px 14px; font-size:0.84rem;">Send</button>
+        </div>
       </div>
 
       <!-- Final Approval Action Bar (hidden after approval) -->
@@ -1047,6 +1146,9 @@
       currentStep: 1,
       busy: false,
       auditFilterSessionOnly: false,
+      gate1WasModified: false,
+      gate1ChatHistory: [],
+      gate2ChatHistory: [],
     };
 
     const els = {
@@ -1121,6 +1223,14 @@
       btnAuditAll: document.getElementById("btnAuditAll"),
       btnAuditSession: document.getElementById("btnAuditSession"),
       btnAuditClear: document.getElementById("btnAuditClear"),
+      gate1ChatMessages: document.getElementById("gate1ChatMessages"),
+      gate1ChatInput: document.getElementById("gate1ChatInput"),
+      btnGate1ChatSend: document.getElementById("btnGate1ChatSend"),
+      gate2ChatBox: document.getElementById("gate2ChatBox"),
+      gate2ChatScope: document.getElementById("gate2ChatScope"),
+      gate2ChatMessages: document.getElementById("gate2ChatMessages"),
+      gate2ChatInput: document.getElementById("gate2ChatInput"),
+      btnGate2ChatSend: document.getElementById("btnGate2ChatSend"),
     };
 
     function countWords(text) {
@@ -1290,6 +1400,7 @@
         gate1_approved: ["Gate 1 Approved", "approve"],
         gate1_edited: ["Gate 1 Edited", "approve"],
         gate2_approved: ["Gate 2 Approved", "approve"],
+        ai_edited: ["AI Chat Edit", "gen"],
         rewound: ["Rewind", "rewind"],
       };
       els.auditList.innerHTML = filtered
@@ -1436,6 +1547,13 @@
       state.invocationId = null;
       state.originalDraft = "";
       state.pages = {};
+      state.gate1WasModified = false;
+      state.gate1ChatHistory = [];
+      state.gate2ChatHistory = [];
+      els.gate1ChatMessages.innerHTML = "";
+      els.gate2ChatMessages.innerHTML = "";
+      els.gate1ChatInput.value = "";
+      els.gate2ChatInput.value = "";
       els.panelFinal.classList.add("hidden");
       els.panelHuman.classList.add("hidden");
       els.panelStart.classList.remove("hidden");
@@ -1508,6 +1626,9 @@
         state.sessionId = data.session_id;
         state.invocationId = data.invocation_id;
         state.originalDraft = data.draft_document;
+        state.gate1WasModified = false;
+        state.gate1ChatHistory = [];
+        els.gate1ChatMessages.innerHTML = "";
         state.pages = {};
 
         els.draftDisplay.textContent = data.draft_document;
@@ -1580,6 +1701,9 @@
 
         els.finalApprovedBanner.classList.add("hidden");
         els.finalApprovalBox.classList.remove("hidden");
+        els.gate2ChatBox.classList.remove("hidden");
+        state.gate2ChatHistory = [];
+        els.gate2ChatMessages.innerHTML = "";
         els.approvalNoteInput.value = "";
         renderSelectedPage();
 
@@ -1629,6 +1753,7 @@
 
         updateInspector(data);
         els.finalApprovalBox.classList.add("hidden");
+        els.gate2ChatBox.classList.add("hidden");
         els.finalHeading.textContent = "Workflow Complete — All 3 HTML Artifacts Approved";
         const noteSuffix = data.final_approval_note ? ` Note: "${data.final_approval_note}"` : "";
         els.finalApprovedBanner.innerHTML =
@@ -1717,6 +1842,9 @@
           els.resultSubtitle.textContent = "Regenerated all 3 parallel HTML pages (EN, FR, ES). Review and approve below.";
           els.finalApprovedBanner.classList.add("hidden");
           els.finalApprovalBox.classList.remove("hidden");
+          els.gate2ChatBox.classList.remove("hidden");
+          state.gate2ChatHistory = [];
+          els.gate2ChatMessages.innerHTML = "";
           els.approvalNoteInput.value = "";
           renderSelectedPage();
           els.panelHuman.classList.add("hidden");
@@ -1745,7 +1873,7 @@
     });
 
     els.btnApprove.addEventListener("click", () => {
-      resumeDraftGate(state.originalDraft, false);
+      resumeDraftGate(state.originalDraft, state.gate1WasModified);
     });
 
     els.btnEdit.addEventListener("click", () => {
@@ -1774,6 +1902,122 @@
       }
       const wasChanged = editedText !== state.originalDraft.trim();
       resumeDraftGate(editedText, wasChanged);
+    });
+
+    function appendChatBubble(container, role, text) {
+      const div = document.createElement("div");
+      div.className = `chat-msg ${role}`;
+      div.textContent = text;
+      container.appendChild(div);
+      container.scrollTop = container.scrollHeight;
+    }
+
+    async function sendGate1Chat() {
+      const msg = els.gate1ChatInput.value.trim();
+      if (!msg || !state.sessionId || state.busy) return;
+      showError("");
+
+      // Use editor text if the manual editor is currently open, otherwise current draft
+      const currentText = !els.editorMode.classList.contains("hidden")
+        ? els.draftEditor.value
+        : state.originalDraft;
+
+      appendChatBubble(els.gate1ChatMessages, "user", msg);
+      els.gate1ChatInput.value = "";
+      els.btnGate1ChatSend.disabled = true;
+      els.gate1ChatInput.disabled = true;
+
+      try {
+        const res = await fetch("/api/workflow/chat-edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: state.sessionId,
+            gate: "gate1",
+            message: msg,
+            current_content: currentText,
+            history: state.gate1ChatHistory,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "AI edit failed");
+
+        state.gate1ChatHistory.push({ role: "user", text: msg });
+        state.gate1ChatHistory.push({ role: "assistant", text: data.reply });
+        appendChatBubble(els.gate1ChatMessages, "assistant", data.reply);
+
+        state.originalDraft = data.updated_content;
+        state.gate1WasModified = true;
+        els.draftDisplay.textContent = data.updated_content;
+        els.draftEditor.value = data.updated_content;
+        updateWordCount(data.updated_content);
+      } catch (err) {
+        showError(err.message);
+        appendChatBubble(els.gate1ChatMessages, "assistant", `Error: ${err.message}`);
+      } finally {
+        els.btnGate1ChatSend.disabled = false;
+        els.gate1ChatInput.disabled = false;
+        els.gate1ChatInput.focus();
+      }
+    }
+
+    async function sendGate2Chat() {
+      const msg = els.gate2ChatInput.value.trim();
+      if (!msg || !state.sessionId || state.busy) return;
+      showError("");
+
+      const scope = els.gate2ChatScope.value === "all" ? "all" : state.selectedLang;
+      const currentPages = {};
+      Object.entries(state.pages).forEach(([code, info]) => {
+        currentPages[code] = info.html || "";
+      });
+
+      appendChatBubble(els.gate2ChatMessages, "user", `[${scope.toUpperCase()}] ${msg}`);
+      els.gate2ChatInput.value = "";
+      els.btnGate2ChatSend.disabled = true;
+      els.gate2ChatInput.disabled = true;
+
+      try {
+        const res = await fetch("/api/workflow/chat-edit", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: state.sessionId,
+            gate: "gate2",
+            message: msg,
+            language: scope,
+            current_pages: currentPages,
+            history: state.gate2ChatHistory,
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.detail || "AI HTML edit failed");
+
+        state.gate2ChatHistory.push({ role: "user", text: msg });
+        state.gate2ChatHistory.push({ role: "assistant", text: data.reply });
+        appendChatBubble(els.gate2ChatMessages, "assistant", data.reply);
+
+        Object.entries(data.updated_pages || {}).forEach(([code, info]) => {
+          state.pages[code] = info;
+        });
+        renderSelectedPage();
+      } catch (err) {
+        showError(err.message);
+        appendChatBubble(els.gate2ChatMessages, "assistant", `Error: ${err.message}`);
+      } finally {
+        els.btnGate2ChatSend.disabled = false;
+        els.gate2ChatInput.disabled = false;
+        els.gate2ChatInput.focus();
+      }
+    }
+
+    els.btnGate1ChatSend.addEventListener("click", sendGate1Chat);
+    els.gate1ChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendGate1Chat();
+    });
+    els.btnGate2ChatSend.addEventListener("click", sendGate2Chat);
+    els.gate2ChatInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") sendGate2Chat();
     });
 
     els.btnApproveFinal.addEventListener("click", approveFinalArtifacts);

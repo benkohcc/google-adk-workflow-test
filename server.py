@@ -15,6 +15,7 @@ from typing import Any, AsyncGenerator, Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from google import genai
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -226,6 +227,16 @@ class FinalApprovalRequest(BaseModel):
 class RewindWorkflowRequest(BaseModel):
     session_id: str
     target_step: int  # 1, 2, or 3
+
+
+class ChatEditRequest(BaseModel):
+    session_id: str
+    gate: Literal["gate1", "gate2"]
+    message: str
+    current_content: str = ""
+    language: Literal["en", "fr", "es", "all"] = "en"
+    current_pages: dict[str, str] = {}
+    history: list[dict[str, str]] = []
 
 
 def _strip_html_fences(raw_html: str) -> str:
@@ -1555,6 +1566,174 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
         "final_document": str(session.state.get("final_document", "")),
         "pages": pages,
         "events": events_log,
+    }
+
+
+@api.post("/api/workflow/chat-edit")
+async def chat_edit_content(req: ChatEditRequest) -> dict[str, Any]:
+    """Conversational AI assistant that modifies content inside Human Gate 1 or Human Gate 2."""
+    _require_api_key()
+
+    run_info = workflow_runs.get(req.session_id)
+    if not run_info:
+        raise HTTPException(status_code=404, detail="Workflow session not found.")
+
+    user_msg = req.message.strip()
+    if not user_msg:
+        raise HTTPException(status_code=400, detail="Chat message cannot be empty.")
+
+    engine_name = run_info.get("engine", "adk")
+    model_name = writer_agent_instance.model
+    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
+    client = genai.Client(api_key=api_key)
+    t0 = time.perf_counter()
+
+    # Format recent conversation turns for continuity
+    history_lines = []
+    for turn in req.history[-8:]:
+        role = "User" if turn.get("role") == "user" else "Assistant"
+        history_lines.append(f"{role}: {turn.get('text', '')}")
+    history_block = "\n".join(history_lines) if history_lines else "(first message)"
+
+    # ---------------- Gate 1: Conversational Draft Editor ----------------
+    if req.gate == "gate1":
+        prompt = (
+            "You are a helpful editorial assistant collaborating with a human reviewer "
+            "at Human Gate 1 of a document workflow.\n"
+            "Apply the user's requested changes to the CURRENT DOCUMENT below.\n"
+            "Return ONLY a valid JSON object (no markdown fences) with exactly two keys:\n"
+            '  "reply": a concise 1-2 sentence explanation of the changes you made,\n'
+            '  "updated_content": the complete updated plain-text document.\n\n'
+            f"CONVERSATION HISTORY:\n{history_block}\n\n"
+            f"CURRENT DOCUMENT:\n{req.current_content}\n\n"
+            f"USER REQUEST:\n{user_msg}"
+        )
+        try:
+            resp = await client.aio.models.generate_content(
+                model=model_name,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json"),
+            )
+            parsed = json.loads((resp.text or "{}").strip())
+            reply = str(parsed.get("reply") or "Updated the document.").strip()
+            updated_content = str(parsed.get("updated_content") or req.current_content).strip()
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"AI editor error: {exc}") from exc
+
+        ver = _record_artifact(
+            session_id=req.session_id,
+            key="draft_essay",
+            filename="draft_essay.txt",
+            content=updated_content,
+            actor="ai_editor_agent",
+            media_type="text/plain",
+        )
+        _record_audit(
+            engine=engine_name,
+            session_id=req.session_id,
+            step="Step 2: Human Gate 1",
+            actor="ai_editor_agent",
+            action="ai_edited",
+            summary=f'AI updated draft (v{ver["version"]}): "{user_msg}" — {reply}',
+            duration_ms=int((time.perf_counter() - t0) * 1000),
+            metadata={"content": updated_content, "user_request": user_msg},
+        )
+        return {
+            "gate": "gate1",
+            "reply": reply,
+            "updated_content": updated_content,
+            "version": ver["version"],
+        }
+
+    # ---------------- Gate 2: Conversational HTML Webpage Editor ----------------
+    lang_lookup = {code: (lang_name, html_lang) for code, lang_name, html_lang in LANGUAGES}
+    target_codes = ["en", "fr", "es"] if req.language == "all" else [req.language]
+
+    async def _edit_single_html(code: str) -> tuple[str, str, str]:
+        lang_name, html_lang = lang_lookup[code]
+        current_html = req.current_pages.get(code, "")
+        prompt = (
+            f"You are an expert frontend web designer and fluent {lang_name} editor "
+            f"helping a human reviewer refine a standalone HTML5 page (<html lang=\"{html_lang}\">) "
+            f"at Human Gate 2.\n"
+            f"Apply the user's requested changes to the CURRENT HTML below while keeping all text in {lang_name}.\n"
+            "Return ONLY a valid JSON object (no markdown fences) with exactly two keys:\n"
+            '  "reply": a concise 1-2 sentence summary of what you updated,\n'
+            '  "updated_html": the complete updated standalone HTML5 document starting with <!DOCTYPE html> and ending with </html>.\n\n'
+            f"CONVERSATION HISTORY:\n{history_block}\n\n"
+            f"CURRENT HTML ({lang_name}):\n{current_html}\n\n"
+            f"USER REQUEST:\n{user_msg}"
+        )
+        resp = await client.aio.models.generate_content(
+            model=model_name,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
+        )
+        parsed = json.loads((resp.text or "{}").strip())
+        reply_text = str(parsed.get("reply") or f"Updated {lang_name} webpage.").strip()
+        updated_html = _strip_html_fences(str(parsed.get("updated_html") or current_html))
+        return code, reply_text, updated_html
+
+    try:
+        results = await asyncio.gather(*[_edit_single_html(c) for c in target_codes])
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"AI HTML editor error: {exc}") from exc
+
+    updated_pages: dict[str, dict[str, str]] = {}
+    replies: list[str] = []
+    duration_ms = int((time.perf_counter() - t0) * 1000)
+
+    # Merge updated links into run_info["last_page_links"]
+    existing_links = {
+        lnk["label"].lower(): lnk for lnk in run_info.get("last_page_links", [])
+    }
+
+    for code, reply_text, updated_html in results:
+        lang_name, _ = lang_lookup[code]
+        (OUTPUT_DIR / f"latest_{code}.html").write_text(updated_html, encoding="utf-8")
+        ver = _record_artifact(
+            session_id=req.session_id,
+            key=f"webpage_{code}",
+            filename=f"webpage_{code}.html",
+            content=updated_html,
+            actor=f"ai_designer_agent_{code}",
+            media_type="text/html",
+        )
+        updated_pages[code] = {
+            "language": lang_name,
+            "html": updated_html,
+            "output_url": ver["url"],
+            "version": str(ver["version"]),
+        }
+        existing_links[code] = {
+            "label": code.upper(),
+            "language": lang_name,
+            "url": ver["url"],
+        }
+        replies.append(f"{lang_name}: {reply_text}" if len(results) > 1 else reply_text)
+        _record_audit(
+            engine=engine_name,
+            session_id=req.session_id,
+            step=f"Step 4: Human Gate 2 ({lang_name})",
+            actor=f"ai_designer_agent_{code}",
+            action="ai_edited",
+            summary=f'AI updated {lang_name} HTML (v{ver["version"]}): "{user_msg}"',
+            duration_ms=duration_ms,
+            metadata={
+                "language": lang_name,
+                "user_request": user_msg,
+                "links": [{"label": f"Open {lang_name} HTML", "url": ver["url"]}],
+            },
+        )
+
+    run_info["last_page_links"] = [
+        existing_links[c] for c in ("en", "fr", "es") if c in existing_links
+    ]
+
+    return {
+        "gate": "gate2",
+        "reply": " | ".join(replies),
+        "updated_pages": updated_pages,
     }
 
 
