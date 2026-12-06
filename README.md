@@ -22,19 +22,17 @@ Multi-step agentic workflows often need humans to review, edit, and sign off at 
 
 ```mermaid
 flowchart LR
-    Start["Enter topic<br/>POST /api/workflow/start"] --> S1["Step 1: writer_agent<br/>(LlmAgent)"]
-    S1 -- "draft_document" --> S2["Step 2: human_review_agent<br/>(Gate 1 — BaseAgent)"]
-    S2 -- "Pause (long_running_tool_ids)" --> UI1{"Gate 1 UI:<br/>Approve or Edit → Done"}
-    UI1 -- "POST /api/workflow/resume<br/>→ final_document" --> P["Step 3: ParallelAgent"]
-    subgraph Parallel ["3 Parallel Webpage Agents"]
-        P --> EN["webpage_agent_en<br/>(English HTML)"]
-        P --> FR["webpage_agent_fr<br/>(French HTML)"]
-        P --> ES["webpage_agent_es<br/>(Spanish HTML)"]
-    end
-    EN & FR & ES -- "webpage_html_{en,fr,es}" --> S4["Step 4: final_approval_agent<br/>(Gate 2 — BaseAgent)"]
-    S4 -- "Pause (long_running_tool_ids)" --> UI2{"Gate 2 UI:<br/>Review EN/FR/ES & Approve"}
-    UI2 -- "POST /api/workflow/approve-final" --> Done["Approved & Saved<br/>output/latest_{en,fr,es}.html"]
+    W["1. writer_agent"] -->|draft_document| G1(["2. human_review_agent (Gate 1)"])
+    G1 -->|final_document| EN["3a. webpage_agent_en (English)"]
+    G1 -->|final_document| FR["3b. webpage_agent_fr (French)"]
+    G1 -->|final_document| ES["3c. webpage_agent_es (Spanish)"]
+    EN --> G2(["4. final_approval_agent (Gate 2)"])
+    FR --> G2
+    ES --> G2
+    G2 -->|Approved| Done(["Saved to output/"])
 ```
+
+*(Users can also rewind to Step 1, Step 2, or Step 3 at any time to overwrite downstream outputs and re-run later steps.)*
 
 ### Step-by-Step Lifecycle
 
