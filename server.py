@@ -15,7 +15,6 @@ from typing import Any, AsyncGenerator, Literal
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
-from google import genai
 from google.adk.runners import Runner
 from google.adk.sessions import InMemorySessionService
 from google.genai import types
@@ -29,6 +28,10 @@ from agent.adk2_workflow import (  # noqa: E402
     GATE1_INTERRUPT_ID,
     GATE2_INTERRUPT_ID,
     create_adk2_workflow,
+)
+from agent.chat_editor import (  # noqa: E402
+    run_draft_editor_chat,
+    run_html_editor_chat,
 )
 from agent.langgraph_workflow import (  # noqa: E402
     Command,
@@ -1571,7 +1574,7 @@ async def rewind_workflow(req: RewindWorkflowRequest) -> dict[str, Any]:
 
 @api.post("/api/workflow/chat-edit")
 async def chat_edit_content(req: ChatEditRequest) -> dict[str, Any]:
-    """Conversational AI assistant that modifies content inside Human Gate 1 or Human Gate 2."""
+    """Conversational ADK LlmAgent assistant that modifies content inside Gate 1 or Gate 2."""
     _require_api_key()
 
     run_info = workflow_runs.get(req.session_id)
@@ -1584,39 +1587,17 @@ async def chat_edit_content(req: ChatEditRequest) -> dict[str, Any]:
 
     engine_name = run_info.get("engine", "adk")
     model_name = writer_agent_instance.model
-    api_key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    client = genai.Client(api_key=api_key)
     t0 = time.perf_counter()
 
-    # Format recent conversation turns for continuity
-    history_lines = []
-    for turn in req.history[-8:]:
-        role = "User" if turn.get("role") == "user" else "Assistant"
-        history_lines.append(f"{role}: {turn.get('text', '')}")
-    history_block = "\n".join(history_lines) if history_lines else "(first message)"
-
-    # ---------------- Gate 1: Conversational Draft Editor ----------------
+    # ---------------- Gate 1: ADK Draft Editor LlmAgent ----------------
     if req.gate == "gate1":
-        prompt = (
-            "You are a helpful editorial assistant collaborating with a human reviewer "
-            "at Human Gate 1 of a document workflow.\n"
-            "Apply the user's requested changes to the CURRENT DOCUMENT below.\n"
-            "Return ONLY a valid JSON object (no markdown fences) with exactly two keys:\n"
-            '  "reply": a concise 1-2 sentence explanation of the changes you made,\n'
-            '  "updated_content": the complete updated plain-text document.\n\n'
-            f"CONVERSATION HISTORY:\n{history_block}\n\n"
-            f"CURRENT DOCUMENT:\n{req.current_content}\n\n"
-            f"USER REQUEST:\n{user_msg}"
-        )
         try:
-            resp = await client.aio.models.generate_content(
+            reply, updated_content = await run_draft_editor_chat(
+                message=user_msg,
+                current_content=req.current_content,
+                history=req.history,
                 model=model_name,
-                contents=prompt,
-                config=types.GenerateContentConfig(response_mime_type="application/json"),
             )
-            parsed = json.loads((resp.text or "{}").strip())
-            reply = str(parsed.get("reply") or "Updated the document.").strip()
-            updated_content = str(parsed.get("updated_content") or req.current_content).strip()
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"AI editor error: {exc}") from exc
 
@@ -1645,34 +1626,22 @@ async def chat_edit_content(req: ChatEditRequest) -> dict[str, Any]:
             "version": ver["version"],
         }
 
-    # ---------------- Gate 2: Conversational HTML Webpage Editor ----------------
+    # ---------------- Gate 2: ADK Web Designer LlmAgent ----------------
     lang_lookup = {code: (lang_name, html_lang) for code, lang_name, html_lang in LANGUAGES}
     target_codes = ["en", "fr", "es"] if req.language == "all" else [req.language]
 
     async def _edit_single_html(code: str) -> tuple[str, str, str]:
         lang_name, html_lang = lang_lookup[code]
         current_html = req.current_pages.get(code, "")
-        prompt = (
-            f"You are an expert frontend web designer and fluent {lang_name} editor "
-            f"helping a human reviewer refine a standalone HTML5 page (<html lang=\"{html_lang}\">) "
-            f"at Human Gate 2.\n"
-            f"Apply the user's requested changes to the CURRENT HTML below while keeping all text in {lang_name}.\n"
-            "Return ONLY a valid JSON object (no markdown fences) with exactly two keys:\n"
-            '  "reply": a concise 1-2 sentence summary of what you updated,\n'
-            '  "updated_html": the complete updated standalone HTML5 document starting with <!DOCTYPE html> and ending with </html>.\n\n'
-            f"CONVERSATION HISTORY:\n{history_block}\n\n"
-            f"CURRENT HTML ({lang_name}):\n{current_html}\n\n"
-            f"USER REQUEST:\n{user_msg}"
-        )
-        resp = await client.aio.models.generate_content(
+        reply_text, updated_html = await run_html_editor_chat(
+            message=user_msg,
+            current_html=current_html,
+            language_name=lang_name,
+            html_lang=html_lang,
+            history=req.history,
             model=model_name,
-            contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
-        parsed = json.loads((resp.text or "{}").strip())
-        reply_text = str(parsed.get("reply") or f"Updated {lang_name} webpage.").strip()
-        updated_html = _strip_html_fences(str(parsed.get("updated_html") or current_html))
-        return code, reply_text, updated_html
+        return code, reply_text, _strip_html_fences(updated_html)
 
     try:
         results = await asyncio.gather(*[_edit_single_html(c) for c in target_codes])

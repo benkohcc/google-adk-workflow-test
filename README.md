@@ -44,7 +44,7 @@ flowchart LR
 
 2. **Step 2 — `human_review_agent` (Gate 1 — `HumanReviewGateAgent`)**
    - Pauses the workflow for human review.
-   - In the UI, the human can **Approve** the draft as-is, **edit manually** via **Edit Document**, or **converse with the AI Editor Agent** in a chat right inside Gate 1 to revise the draft iteratively (each AI edit increments `draft_essay.txt` in the **Artifacts** tab and streams to the **Activity Log**).
+   - In the UI, the human can **Approve** the draft as-is, **edit manually** via **Edit Document**, or **converse with the ADK Draft Editor Agent** (`agent/chat_editor.py`, equipped with `google_search` grounding) right inside Gate 1 to look up facts and revise the draft iteratively (each AI edit increments `draft_essay.txt` in the **Artifacts** tab and streams to the **Activity Log**).
    - Resuming commits the verbatim text into shared state (`final_document`).
 
 3. **Step 3 — `multilingual_webpage_agents` (`ParallelAgent`)**
@@ -56,7 +56,7 @@ flowchart LR
 
 4. **Step 4 — `final_approval_agent` (Gate 2 — `FinalApprovalGateAgent`)**
    - Pauses a second time after all 3 parallel agents finish.
-   - The UI displays language tabs (**English**, **Français**, **Español**) with live `<iframe>` previews, raw HTML source, and a **Chat with AI Web Designer** panel that lets you converse with AI to refine styling, layout, or wording on the **current language tab** or **all 3 languages** in parallel (incrementing `webpage_{en,fr,es}.html` versions in the **Artifacts** tab).
+   - The UI displays language tabs (**English**, **Français**, **Español**) with live `<iframe>` previews, raw HTML source, and a **Chat with AI Web Designer** panel (`agent/chat_editor.py`, ADK `LlmAgent` with `google_search`) that lets you converse with AI to refine styling, layout, or factual details on the **current language tab** or **all 3 languages** in parallel (incrementing `webpage_{en,fr,es}.html` versions in the **Artifacts** tab).
    - Clicking **Approve All 3 HTML Artifacts** resumes Gate 2 (`POST /api/workflow/approve-final`), commits `final_approval_status="approved"` and `approved_languages=["en", "fr", "es"]`, and completes the workflow.
 
 ### Going Back to an Earlier Step (Rewind & Overwrite)
@@ -172,7 +172,8 @@ For a deeper architectural walkthrough and blueprints for other projects, see [`
 │   ├── __init__.py
 │   ├── workflow.py            # ADK v1: SequentialAgent, ParallelAgent (EN/FR/ES), Gate 1 & Gate 2 BaseAgents
 │   ├── adk2_workflow.py       # ADK 2.x: google.adk.workflow.Workflow, JoinNode, RequestInput, native routed rewind loops
-│   └── langgraph_workflow.py  # LangGraph: StateGraph, TypedDict state, interrupt(), MemorySaver time-travel
+│   ├── langgraph_workflow.py  # LangGraph: StateGraph, TypedDict state, interrupt(), MemorySaver time-travel
+│   └── chat_editor.py         # Standalone ADK LlmAgent wrappers (with google_search) for Gate 1 & Gate 2 AI chat editing
 ├── docs/
 │   └── images/                # UI screenshots embedded in this README
 ├── server.py                  # 3-engine FastAPI server (/start, /resume, /approve-final, /rewind, /health, /output)
